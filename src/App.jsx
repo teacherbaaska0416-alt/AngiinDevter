@@ -1630,12 +1630,59 @@ function typingKeyboardVisible(row) {
 
 const HEADER_TITLE_DEFAULT = "Багшийн самбар";
 const HEADER_SUBTITLE_DEFAULT = "Анги, хичээл, шалгалт, үр дүнгээ нэг дороос удирдана.";
+const HEADER_SUBJECT_MAX = 8;
+const HEADER_SUBJECT_NAME_MAX = 40;
+
+function parseHeaderSubjects(value) {
+  const raw = String(value || "").trim();
+  if (!raw || raw === HEADER_TITLE_DEFAULT) return [];
+  const seen = new Set();
+  const names = [];
+  for (const part of raw.split(/[,，;；\n]+/)) {
+    const name = part.replace(/\s*хичээлийн багш$/i, "").trim().slice(0, HEADER_SUBJECT_NAME_MAX);
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    names.push(name);
+    if (names.length >= HEADER_SUBJECT_MAX) break;
+  }
+  return names;
+}
+
+function formatHeaderSubjects(names) {
+  return parseHeaderSubjects((names || []).join(", ")).join(", ");
+}
+
+function headerSubjectInputs(value) {
+  const names = parseHeaderSubjects(value);
+  return names.length ? names : [""];
+}
 
 function subjectTeacherHeading(subject) {
-  const name = String(subject || "").trim();
-  if (!name || name === HEADER_TITLE_DEFAULT) return HEADER_TITLE_DEFAULT;
-  if (/хичээлийн багш$/i.test(name)) return name;
-  return `${name} хичээлийн багш`;
+  const names = parseHeaderSubjects(subject);
+  if (!names.length) return HEADER_TITLE_DEFAULT;
+  return `${names.join(", ")} хичээлийн багш`;
+}
+
+function uniqueSubjectNames(subjects = []) {
+  const seen = new Set();
+  const names = [];
+  const ranked = [...subjects].sort((a, b) => (Number(a.grade) || 99) - (Number(b.grade) || 99) || String(a.name || "").localeCompare(String(b.name || ""), "mn"));
+  for (const subject of ranked) {
+    const name = String(subject?.name || "").trim();
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    names.push(name);
+  }
+  return names;
+}
+
+function quizSubjectNames(headerTitle, subjects = []) {
+  const fromProfile = parseHeaderSubjects(headerTitle);
+  return fromProfile.length ? fromProfile : uniqueSubjectNames(subjects);
 }
 
 function teacherAccountFromUser(user) {
@@ -1872,8 +1919,6 @@ export default function ClassroomApp() {
   }, [loadAll]);
 
   useEffect(() => {
-    const names = subjects.map((s) => s.name);
-    const first = names[0] || "";
     setLessonForm((f) => {
       if (!subjects.length) {
         return f.subject || f.subjectId ? { ...f, subject: "", subjectId: null, grade: null } : f;
@@ -1895,12 +1940,13 @@ export default function ClassroomApp() {
       return { ...f, subject: picked.name, subjectId: picked.id, grade: picked.grade ?? null, groupId: null };
     });
     setQuizForm((f) => {
-      if (f.subject && (names.includes(f.subject) || editingQuizId)) return f;
-      if (!names.length) return f.subject && editingQuizId ? f : { ...f, subject: "" };
-      if (!f.subject) return { ...f, subject: first };
+      const quizNames = quizSubjectNames(teacherUser?.headerTitle, subjects);
+      if (f.subject && (quizNames.includes(f.subject) || editingQuizId)) return f;
+      if (!quizNames.length) return f.subject && editingQuizId ? f : { ...f, subject: "" };
+      if (!f.subject) return { ...f, subject: quizNames[0] };
       return f;
     });
-  }, [subjects, editingQuizId]);
+  }, [subjects, editingQuizId, teacherUser?.headerTitle]);
 
   useEffect(() => {
     const onPageShow = (e) => {
@@ -2516,7 +2562,12 @@ export default function ClassroomApp() {
           grade: fallback?.grade ?? null,
         };
       });
-      setQuizForm((f) => (f.subject === removed.name && !editingQuizId ? { ...f, subject: fallback?.name || "" } : f));
+      setQuizForm((f) => {
+        if (editingQuizId) return f;
+        const quizNames = quizSubjectNames(teacherUser?.headerTitle, next);
+        if (f.subject && quizNames.includes(f.subject)) return f;
+        return { ...f, subject: quizNames[0] || "" };
+      });
       setLessons((list) => list.map((l) => (l.subjectId === id ? { ...l, subjectId: null, groupId: null } : l)));
       setLessonGroups((list) => list.filter((g) => g.subjectId !== id));
     }
@@ -2830,7 +2881,7 @@ export default function ClassroomApp() {
   function quizFormMissingHints() {
     const hints = [];
     if (!quizForm.title.trim()) hints.push("Шалгалтын гарчиг оруулна");
-    if (!quizForm.subject.trim()) hints.push("Хичээл сонгоно. Эхлээд «Хичээлүүд» хэсэгт заах хичээлээ үүсгэнэ");
+    if (!quizForm.subject.trim()) hints.push("Судлагдахуун сонгоно. Эхлээд багшийн мэдээлэлд судлагдахуун нэмнэ");
     if (!(Number(quizForm.durationMinutes) > 0)) hints.push("Шалгалтын хугацаа (минут) оруулна");
     if (!quizForm.classId && !(Number(quizForm.grade) > 0)) {
       hints.push(classes.length ? "Шалгалт харагдах ангийг сонгоно" : "Түвшин (анги) сонгоно, эсвэл эхлээд анги үүсгэнэ");
@@ -2926,8 +2977,7 @@ export default function ClassroomApp() {
   async function saveHeaderSettings({ name, title, subtitle }) {
     if (!supabase || !teacherUser?.id) return;
     const headerName = name.trim().slice(0, 80);
-    const rawTitle = title.trim().slice(0, 60);
-    const headerTitle = !rawTitle || rawTitle === HEADER_TITLE_DEFAULT ? "" : rawTitle.replace(/\s*хичээлийн багш$/i, "").trim();
+    const headerTitle = formatHeaderSubjects(parseHeaderSubjects(title));
     const headerSubtitle = subtitle.trim() === HEADER_SUBTITLE_DEFAULT ? "" : subtitle.trim().slice(0, 160);
     setHeaderSaving(true);
     setSaveError("");
@@ -2948,7 +2998,7 @@ export default function ClassroomApp() {
     const only = classes.length === 1 ? classes[0] : null;
     setQuizForm({
       ...emptyQuizForm(),
-      subject: subjects[0]?.name || "",
+      subject: quizSubjectNames(teacherUser?.headerTitle, subjects)[0] || "",
       classId: only?.id || "",
       grade: only?.grade ?? "",
     });
@@ -2960,7 +3010,7 @@ export default function ClassroomApp() {
     setEditingQuizId(quiz.id);
     setQuizForm({
       title: quiz.title || "",
-      subject: quiz.subject || subjects[0]?.name || "",
+      subject: quiz.subject || quizSubjectNames(teacherUser?.headerTitle, subjects)[0] || "",
       durationMinutes: Number(quiz.durationMinutes) > 0 ? Number(quiz.durationMinutes) : 30,
       classId: quiz.classId || "",
       grade: quiz.grade ?? "",
@@ -5136,8 +5186,9 @@ function HeaderSettings({
   onBack,
 }) {
   const [name, setName] = useState(headerName);
-  const [title, setTitle] = useState(headerTitle === HEADER_TITLE_DEFAULT ? "" : headerTitle);
+  const [subjects, setSubjects] = useState(() => headerSubjectInputs(headerTitle));
   const [subtitle, setSubtitle] = useState(headerSubtitle || HEADER_SUBTITLE_DEFAULT);
+  const title = formatHeaderSubjects(subjects);
   const subjectPreview = subjectTeacherHeading(title);
 
   return (
@@ -5184,18 +5235,48 @@ function HeaderSettings({
         />
         <p className="text-xs mb-4" style={{ color: "#64748B" }}>Толгойн гарчгийн дээр харагдана. Хоосон бол нуугдана.</p>
 
-        <label className="text-sm font-medium block mb-1" style={{ color: "#0F172A" }}>Хичээл</label>
-        <input
-          className="cn-input w-full px-3 py-2 text-sm mb-1"
-          value={title}
-          maxLength={60}
-          placeholder="Жишээ: Математик"
-          onChange={(e) => setTitle(e.target.value)}
-        />
+        <label className="text-sm font-medium block mb-1" style={{ color: "#0F172A" }}>Судлагдахуун</label>
+        <div className="space-y-2 mb-2">
+          {subjects.map((subject, index) => (
+            <div key={index} className="flex items-center gap-2">
+              <input
+                className="cn-input flex-1 min-w-0 px-3 py-2 text-sm"
+                value={subject}
+                maxLength={HEADER_SUBJECT_NAME_MAX}
+                placeholder={index === 0 ? "Жишээ: Математик" : "Жишээ: Физик"}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  setSubjects((list) => list.map((item, i) => (i === index ? value : item)));
+                }}
+              />
+              {subjects.length > 1 ? (
+                <button
+                  type="button"
+                  onClick={() => setSubjects((list) => list.filter((_, i) => i !== index))}
+                  className="cn-btn-secondary rounded-md px-2.5 py-2"
+                  style={{ color: "#9A3324" }}
+                  title="Хасах"
+                  aria-label="Судлагдахуун хасах"
+                >
+                  <Trash2 size={14} />
+                </button>
+              ) : null}
+            </div>
+          ))}
+        </div>
+        {subjects.length < HEADER_SUBJECT_MAX ? (
+          <button
+            type="button"
+            onClick={() => setSubjects((list) => [...list, ""])}
+            className="cn-btn-secondary rounded-md px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5 mb-2"
+          >
+            <Plus size={13} /> Судлагдахуун нэмэх
+          </button>
+        ) : null}
         <p className="text-xs mb-4" style={{ color: "#64748B" }}>
-          {title.trim()
+          {title
             ? `Толгой дээр «${subjectPreview}» гэж харагдана.`
-            : "Ямар хичээлийн багш болохоо бичнэ. Хоосон бол «Багшийн самбар» гэж харагдана."}
+            : "Нэгээс олон судлагдахуун нэмж болно. Хоосон бол «Багшийн самбар» гэж харагдана."}
         </p>
 
         <label className="text-sm font-medium block mb-1" style={{ color: "#0F172A" }}>Тайлбар</label>
@@ -5336,26 +5417,25 @@ function BackRow({ onBack, title }) {
   );
 }
 
-function SubjectSelect({ subjects = [], value, onChange }) {
-  const options = [...subjects].sort((a, b) => (Number(a.grade) || 99) - (Number(b.grade) || 99) || String(a.name || "").localeCompare(String(b.name || ""), "mn"));
-  const names = options.map((s) => s.name);
-  const extra = value && !names.includes(value) ? [value] : [];
+function SubjectSelect({ options = [], value, onChange }) {
+  const extra = value && !options.includes(value) ? [value] : [];
   return (
-    <select
-      className="cn-select w-full px-3 py-2 text-sm mb-3"
-      value={value || ""}
-      onChange={(e) => onChange(e.target.value)}
-    >
-      <option value="">{options.length ? "Хичээл сонгоно уу" : "Эхлээд хичээл үүсгэнэ үү"}</option>
-      {options.map((s) => (
-        <option key={s.id || `${s.grade}-${s.name}`} value={s.name}>
-          {s.grade ? `${s.grade}-р · ` : ""}{s.name}
-        </option>
-      ))}
-      {extra.map((n) => (
-        <option key={`extra-${n}`} value={n}>{n}</option>
-      ))}
-    </select>
+    <div className="mb-3">
+      <label className="text-sm font-medium block mb-1" style={{ color: "#0F172A" }}>Судлагдахуун</label>
+      <select
+        className="cn-select w-full px-3 py-2 text-sm"
+        value={value || ""}
+        onChange={(e) => onChange(e.target.value)}
+      >
+        <option value="">{options.length ? "Судлагдахуун сонгоно уу" : "Эхлээд судлагдахуун нэмнэ үү"}</option>
+        {options.map((name) => (
+          <option key={name} value={name}>{name}</option>
+        ))}
+        {extra.map((n) => (
+          <option key={`extra-${n}`} value={n}>{n}</option>
+        ))}
+      </select>
+    </div>
   );
 }
 
@@ -6979,8 +7059,10 @@ function QuizBuilder({
   quizFormMissingHints = [],
   classes = [],
   subjects = [],
+  teacherHeaderTitle = "",
 }) {
   const fileRef = useRef(null);
+  const subjectOptions = quizSubjectNames(teacherHeaderTitle, subjects);
   const showForm = Boolean(quizEditorOpen);
   const setShowForm = (open) => setQuizEditorOpen?.(Boolean(open));
   const [importMsg, setImportMsg] = useState("");
@@ -7006,7 +7088,7 @@ function QuizBuilder({
     setImportLoading(true);
     setImportMsg("");
     try {
-      const { parsed } = await readQuizFromFile(file, subjects.map((s) => s.name));
+      const { parsed } = await readQuizFromFile(file, subjectOptions);
       if (!parsed.questions.length) {
         setImportMsg("Асуулт олдсонгүй. Загварын форматыг шалгана уу (1. Асуулт / А) Б) В) Г) / Зөв: Б / Оноо: 1).");
         setImportLoading(false);
@@ -7151,15 +7233,15 @@ function QuizBuilder({
               onChange={(e) => setQuizForm((f) => ({ ...f, title: e.target.value }))}
             />
             <SubjectSelect
-              subjects={subjects}
+              options={subjectOptions}
               value={quizForm.subject}
               onChange={(subject) => setQuizForm((f) => ({ ...f, subject }))}
             />
-            {subjects.length === 0 ? (
+            {subjectOptions.length === 0 ? (
               <p className="text-xs mb-3" style={{ color: "#9A3324" }}>
-                Шалгалтад хичээл сонгохын тулд эхлээд{" "}
-                <button type="button" className="underline" onClick={() => setTab("lesson")}>Хичээлүүд</button>
-                {" "}хэсэгт заах хичээлээ үүсгэнэ үү.
+                Шалгалтад судлагдахуун сонгохын тулд эхлээд{" "}
+                <button type="button" className="underline" onClick={() => setTab("header")}>багшийн мэдээлэл</button>
+                {" "}хэсэгт судлагдахуун нэмнэ үү.
               </p>
             ) : null}
             <div className="mb-4">
