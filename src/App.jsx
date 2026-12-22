@@ -33,11 +33,28 @@ import {
   ZoomIn,
   X,
   ChevronRight,
+  ChevronUp,
+  ChevronDown,
   Camera,
   LayoutDashboard,
   Folder,
   FolderPlus,
+  Bold,
+  Italic,
+  Underline,
+  AlignLeft,
+  AlignCenter,
+  AlignRight,
+  AlignJustify,
+  List,
+  ListOrdered,
+  Undo2,
+  Redo2,
+  Superscript,
+  Subscript,
+  Sigma,
 } from "lucide-react";
+import katex from "katex";
 import * as XLSX from "xlsx";
 import { getDocument, GlobalWorkerOptions } from "pdfjs-dist";
 import pdfWorker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
@@ -510,13 +527,98 @@ function emptyOption() {
   return { text: "", imageUrl: "" };
 }
 
+const QUESTION_TYPES = [
+  { id: "single", label: "Нэг хариулт сонгох" },
+  { id: "multi", label: "Олон хариулт сонгох" },
+  { id: "boolean", label: "Үнэн / Худал" },
+  { id: "open", label: "Задгай хариулт" },
+  { id: "match", label: "Харгалзуулах" },
+  { id: "order", label: "Эрэмбэлэх" },
+];
+
+function questionType(q) {
+  const t = q?.type;
+  if (t === "multi" || t === "boolean" || t === "open" || t === "match" || t === "order") return t;
+  return "single";
+}
+
+function emptyPair() {
+  return { left: emptyOption(), right: emptyOption() };
+}
+
+function normalizePair(pair) {
+  return {
+    left: normalizeOption(pair?.left || emptyOption()),
+    right: normalizeOption(pair?.right || emptyOption()),
+  };
+}
+
+function defaultPairs() {
+  return [emptyPair(), emptyPair(), emptyPair()];
+}
+
+function defaultOrderItems() {
+  return [emptyOption(), emptyOption(), emptyOption()];
+}
+
+function pairHasContent(pair) {
+  const p = normalizePair(pair);
+  return optionHasContent(p.left) && optionHasContent(p.right);
+}
+
+function booleanOptions() {
+  return [
+    { text: "Үнэн", imageUrl: "" },
+    { text: "Худал", imageUrl: "" },
+  ];
+}
+
 function emptyQuestion() {
   return {
+    type: "single",
     text: "",
     imageUrl: "",
     options: [emptyOption(), emptyOption(), emptyOption(), emptyOption()],
     correct: 0,
+    corrects: [],
+    answers: [],
+    pairs: [],
+    items: [],
     points: 1,
+  };
+}
+
+function applyQuestionType(q, type) {
+  const nextType = questionType({ type });
+  const base = { ...q, type: nextType };
+  if (nextType === "boolean") {
+    return {
+      ...base,
+      options: booleanOptions(),
+      correct: q?.correct === 1 ? 1 : 0,
+      corrects: [],
+      answers: [],
+    };
+  }
+  if (nextType === "open") {
+    const answers = Array.isArray(q?.answers) && q.answers.length ? q.answers : [""];
+    return { ...base, answers, corrects: [], pairs: [], items: [] };
+  }
+  if (nextType === "match") {
+    const pairs = Array.isArray(q?.pairs) && q.pairs.length >= 2 ? q.pairs.map(normalizePair) : defaultPairs();
+    return { ...base, pairs, items: [], corrects: [], answers: [] };
+  }
+  if (nextType === "order") {
+    const items = Array.isArray(q?.items) && q.items.length >= 2 ? q.items.map(normalizeOption) : defaultOrderItems();
+    return { ...base, items, pairs: [], corrects: [], answers: [] };
+  }
+  const options = (q?.options || []).map(normalizeOption);
+  while (options.length < 4) options.push(emptyOption());
+  return {
+    ...base,
+    options: options.slice(0, 4),
+    corrects: nextType === "multi" ? (Array.isArray(q?.corrects) && q.corrects.length ? q.corrects : [typeof q?.correct === "number" ? q.correct : 0]) : [],
+    answers: [],
   };
 }
 
@@ -537,7 +639,7 @@ function quizFormIsDirty(form, editingId) {
   if (String(form?.title || "").trim()) return true;
   return (form?.questions || []).some((q) => {
     const nq = normalizeQuestion(q);
-    return questionHasContent(nq) || nq.options.some(optionHasContent);
+    return questionHasContent(nq) || nq.options.some(optionHasContent) || filledOpenAnswers(nq).length > 0 || (nq.pairs || []).some(pairHasContent) || (nq.items || []).some(optionHasContent);
   });
 }
 
@@ -617,7 +719,7 @@ function quizTotalPoints(questions) {
 
 function optionPreview(opt) {
   const o = normalizeOption(opt);
-  if (o.text.trim()) return o.text.trim();
+  if (plainTextFromHtml(o.text) || hasDollarFormula(o.text)) return o.text;
   if (o.imageUrl) return "Зураг";
   return "";
 }
@@ -663,8 +765,28 @@ function attachOriginalOrder(shuffledQuestions, originalQuestions) {
       originalCorrect: typeof nq.originalCorrect === "number"
         ? nq.originalCorrect
         : (source ? source.correct : nq.correct),
+      originalCorrects: Array.isArray(nq.originalCorrects)
+        ? nq.originalCorrects
+        : (source ? source.corrects : nq.corrects),
     };
   });
+}
+
+function optionLabelsForIndexes(nq, indexes) {
+  return (indexes || [])
+    .map((idx) => {
+      const orig = teacherOptionIndex(nq, idx);
+      return LETTERS[orig] || "";
+    })
+    .filter(Boolean)
+    .join(", ");
+}
+
+function optionTextsForIndexes(nq, indexes) {
+  return (indexes || [])
+    .map((idx) => optionPreview(nq.options[idx]))
+    .filter(Boolean)
+    .join(" · ");
 }
 
 function buildAttemptDetails(questions, quizAnswers) {
@@ -672,13 +794,49 @@ function buildAttemptDetails(questions, quizAnswers) {
     const nq = normalizeQuestion(q);
     const pts = questionPoints(nq);
     const chosen = quizAnswers?.[i];
-    const unanswered = chosen === undefined || chosen === null;
-    const isCorrect = !unanswered && chosen === nq.correct;
-    const chosenOpt = !unanswered ? nq.options[chosen] : null;
-    const correctOpt = nq.options[nq.correct];
-    const chosenOrig = unanswered ? null : teacherOptionIndex(nq, chosen);
-    const correctOrig = typeof nq.originalCorrect === "number" ? nq.originalCorrect : teacherOptionIndex(nq, nq.correct);
+    const unanswered = !isQuestionAnswered(nq, chosen);
+    const isCorrect = !unanswered && isQuestionCorrect(nq, chosen);
     const originalIndex = typeof nq.originalIndex === "number" ? nq.originalIndex : i;
+    let chosenLabel = "";
+    let chosenText = "";
+    let chosenImageUrl = "";
+    let correctLabel = "";
+    let correctText = "";
+    let correctImageUrl = "";
+    if (nq.type === "open") {
+      chosenText = unanswered ? "" : String(chosen || "");
+      correctText = filledOpenAnswers(nq).join(" / ");
+    } else if (nq.type === "multi") {
+      const chosenIdx = unanswered ? [] : chosen;
+      const correctIdx = nq.corrects;
+      chosenLabel = unanswered ? "" : optionLabelsForIndexes(nq, chosenIdx);
+      chosenText = unanswered ? "" : optionTextsForIndexes(nq, chosenIdx);
+      correctLabel = Array.isArray(nq.originalCorrects) && nq.originalCorrects.length
+        ? nq.originalCorrects.map((idx) => LETTERS[idx] || "").filter(Boolean).join(", ")
+        : optionLabelsForIndexes(nq, correctIdx);
+      correctText = optionTextsForIndexes(nq, correctIdx);
+    } else if (nq.type === "match") {
+      const rights = matchRightsOf(nq);
+      chosenText = unanswered
+        ? ""
+        : nq.pairs.map((pair, i) => `${plainTextFromHtml(pair.left.text) || i + 1} → ${optionPreview(rights[chosen[i]]) || "—"}`).join("; ");
+      correctText = nq.pairs.map((pair, i) => `${plainTextFromHtml(pair.left.text) || i + 1} → ${optionPreview(pair.right) || "—"}`).join("; ");
+    } else if (nq.type === "order") {
+      const correctItems = [...nq.items].sort((a, b) => (a.originalOptionIndex ?? 0) - (b.originalOptionIndex ?? 0));
+      chosenText = unanswered ? "" : orderItemsByAnswer(nq, chosen).map((item) => optionPreview(item)).join(" → ");
+      correctText = correctItems.map((item) => optionPreview(item)).join(" → ");
+    } else {
+      const chosenOpt = !unanswered ? nq.options[chosen] : null;
+      const correctOpt = nq.options[nq.correct];
+      const chosenOrig = unanswered ? null : teacherOptionIndex(nq, chosen);
+      const correctOrig = typeof nq.originalCorrect === "number" ? nq.originalCorrect : teacherOptionIndex(nq, nq.correct);
+      chosenLabel = chosenOrig != null && LETTERS[chosenOrig] ? LETTERS[chosenOrig] : "";
+      chosenText = chosenOpt ? optionPreview(chosenOpt) : "";
+      chosenImageUrl = chosenOpt?.imageUrl || "";
+      correctLabel = LETTERS[correctOrig] || "";
+      correctText = correctOpt ? optionPreview(correctOpt) : "";
+      correctImageUrl = correctOpt?.imageUrl || "";
+    }
     return {
       text: nq.text,
       imageUrl: nq.imageUrl,
@@ -687,12 +845,12 @@ function buildAttemptDetails(questions, quizAnswers) {
       isCorrect,
       unanswered,
       originalIndex,
-      chosenLabel: chosenOrig != null && LETTERS[chosenOrig] ? LETTERS[chosenOrig] : "",
-      chosenText: chosenOpt ? optionPreview(chosenOpt) : "",
-      chosenImageUrl: chosenOpt?.imageUrl || "",
-      correctLabel: LETTERS[correctOrig] || "",
-      correctText: correctOpt ? optionPreview(correctOpt) : "",
-      correctImageUrl: correctOpt?.imageUrl || "",
+      chosenLabel,
+      chosenText,
+      chosenImageUrl,
+      correctLabel,
+      correctText,
+      correctImageUrl,
     };
   });
   return details.sort((a, b) => a.originalIndex - b.originalIndex);
@@ -920,18 +1078,131 @@ function normalizeAttemptDetails(details) {
   }));
 }
 
+function normalizeOpenAnswers(q) {
+  const list = Array.isArray(q?.answers) ? q.answers : (q?.answer ? [q.answer] : []);
+  return list.map((a) => String(a || ""));
+}
+
+function filledOpenAnswers(q) {
+  return normalizeOpenAnswers(q).map((a) => a.trim()).filter(Boolean);
+}
+
+function normalizeOpenText(value) {
+  return plainTextFromHtml(value).replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function sameIndexSet(a, b) {
+  const left = [...new Set((a || []).map(Number).filter((n) => Number.isInteger(n)))].sort((x, y) => x - y);
+  const right = [...new Set((b || []).map(Number).filter((n) => Number.isInteger(n)))].sort((x, y) => x - y);
+  return left.length === right.length && left.every((v, i) => v === right[i]);
+}
+
+function matchRightsOf(nq) {
+  if (Array.isArray(nq?.matchRights) && nq.matchRights.length) return nq.matchRights;
+  return (nq?.pairs || []).map((pair, i) => ({ ...normalizeOption(pair.right), pairIndex: i }));
+}
+
+function orderItemsByAnswer(nq, answer) {
+  const items = nq?.items || [];
+  const byOrig = {};
+  items.forEach((item, i) => {
+    const orig = typeof item.originalOptionIndex === "number" ? item.originalOptionIndex : i;
+    byOrig[orig] = item;
+  });
+  const order = Array.isArray(answer) ? answer : items.map((item, i) => (typeof item.originalOptionIndex === "number" ? item.originalOptionIndex : i));
+  return order.map((orig) => byOrig[orig]).filter(Boolean);
+}
+
+function isQuestionAnswered(q, answer) {
+  const type = questionType(q);
+  if (type === "open") return Boolean(String(answer || "").trim());
+  if (type === "multi") return Array.isArray(answer) && answer.length > 0;
+  if (type === "match") {
+    const n = (q?.pairs || []).length;
+    return Array.isArray(answer) && answer.length === n && answer.every((v) => typeof v === "number");
+  }
+  if (type === "order") {
+    const n = (q?.items || []).length;
+    return Array.isArray(answer) && answer.length === n;
+  }
+  return typeof answer === "number";
+}
+
+function isQuestionCorrect(q, answer) {
+  const nq = normalizeQuestion(q);
+  if (!isQuestionAnswered(nq, answer)) return false;
+  if (nq.type === "open") {
+    const got = normalizeOpenText(answer);
+    return filledOpenAnswers(nq).some((item) => normalizeOpenText(item) === got);
+  }
+  if (nq.type === "multi") return sameIndexSet(answer, nq.corrects);
+  if (nq.type === "match") {
+    const rights = matchRightsOf(nq);
+    return nq.pairs.every((_, i) => rights[answer[i]]?.pairIndex === i);
+  }
+  if (nq.type === "order") return answer.every((orig, i) => orig === i);
+  return answer === nq.correct;
+}
+
+function questionAnswersValid(q) {
+  const nq = normalizeQuestion(q);
+  if (nq.type === "open") return filledOpenAnswers(nq).length > 0;
+  if (nq.type === "boolean") return nq.correct === 0 || nq.correct === 1;
+  if (nq.type === "multi") return nq.corrects.length > 0 && nq.options.every(optionHasContent);
+  if (nq.type === "match") return nq.pairs.length >= 2 && nq.pairs.every(pairHasContent);
+  if (nq.type === "order") return nq.items.length >= 2 && nq.items.every(optionHasContent);
+  return nq.options.every(optionHasContent);
+}
+
 function normalizeQuestion(q) {
-  const options = (q?.options || []).map(normalizeOption);
-  while (options.length < 4) options.push(emptyOption());
+  const type = questionType(q);
+  let options;
+  if (type === "boolean") {
+    const existing = (q?.options || []).map(normalizeOption);
+    const texts = existing.map((o) => plainTextFromHtml(o.text).trim());
+    options = texts.includes("Үнэн") && texts.includes("Худал") ? existing.slice(0, 2) : booleanOptions();
+  } else if (type === "open" || type === "match" || type === "order") {
+    options = [];
+  } else {
+    options = (q?.options || []).map(normalizeOption);
+    while (options.length < 4) options.push(emptyOption());
+    options = options.slice(0, 4);
+  }
+  let pairs = [];
+  if (type === "match") {
+    pairs = (Array.isArray(q?.pairs) ? q.pairs : []).map(normalizePair);
+    while (pairs.length < 3) pairs.push(emptyPair());
+  }
+  let items = [];
+  if (type === "order") {
+    items = (Array.isArray(q?.items) ? q.items : []).map(normalizeOption);
+    while (items.length < 3) items.push(emptyOption());
+  }
+  const optionCount = options.length || 4;
+  const corrects = type === "multi"
+    ? [...new Set((Array.isArray(q?.corrects) ? q.corrects : (typeof q?.correct === "number" ? [q.correct] : [])).map(Number).filter((n) => Number.isInteger(n) && n >= 0 && n < optionCount))].sort((a, b) => a - b)
+    : [];
   const nq = {
+    type,
     text: q?.text || "",
     imageUrl: q?.imageUrl || "",
-    options: options.slice(0, 4),
-    correct: typeof q?.correct === "number" ? q.correct : 0,
+    options,
+    correct: type === "boolean" ? (q?.correct === 1 ? 1 : 0) : (typeof q?.correct === "number" ? q.correct : 0),
+    corrects,
+    answers: type === "open" ? normalizeOpenAnswers(q) : [],
+    pairs,
+    items,
     points: questionPoints(q),
   };
   if (typeof q?.originalIndex === "number") nq.originalIndex = q.originalIndex;
   if (typeof q?.originalCorrect === "number") nq.originalCorrect = q.originalCorrect;
+  if (Array.isArray(q?.originalCorrects)) nq.originalCorrects = q.originalCorrects;
+  if (Array.isArray(q?.matchRights)) {
+    nq.matchRights = q.matchRights.map((right, i) => ({
+      ...normalizeOption(right),
+      pairIndex: typeof right?.pairIndex === "number" ? right.pairIndex : i,
+    }));
+  }
   return nq;
 }
 
@@ -952,12 +1223,142 @@ function mapQuiz(q) {
 
 function optionHasContent(o) {
   const opt = normalizeOption(o);
-  return Boolean(opt.text.trim() || opt.imageUrl);
+  return Boolean(plainTextFromHtml(opt.text) || hasDollarFormula(opt.text) || opt.imageUrl);
+}
+
+function plainTextFromHtml(value) {
+  const raw = String(value || "");
+  if (!raw) return "";
+  if (typeof DOMParser === "undefined") return raw.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+  const doc = new DOMParser().parseFromString(raw, "text/html");
+  return (doc.body.textContent || "").replace(/\u00a0/g, " ").trim();
+}
+
+function looksLikeRichHtml(value) {
+  return /<\/?(p|div|br|ul|ol|li|b|strong|i|em|u|span|sup|sub|h[1-3])\b/i.test(String(value || ""));
+}
+
+function escapeHtml(value) {
+  return String(value || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function safeTex(value) {
+  return String(value || "")
+    .replace(/[<>]/g, "")
+    .trim()
+    .slice(0, 800);
+}
+
+function renderKatex(tex, display) {
+  try {
+    return katex.renderToString(safeTex(tex), {
+      throwOnError: false,
+      displayMode: Boolean(display),
+      strict: "ignore",
+      trust: false,
+    });
+  } catch {
+    return escapeHtml(tex);
+  }
+}
+
+function renderFormulasIn(root) {
+  if (!root) return;
+  root.querySelectorAll(".cn-formula").forEach((el) => {
+    const tex = el.getAttribute("data-tex") || "";
+    const display = el.getAttribute("data-display") === "1";
+    el.innerHTML = renderKatex(tex, display);
+  });
+}
+
+function dollarsToFormulaHtml(text) {
+  const raw = String(text || "");
+  const re = /\$\$([\s\S]+?)\$\$|\$([^$\n]+?)\$/g;
+  let out = "";
+  let last = 0;
+  let m;
+  while ((m = re.exec(raw))) {
+    out += escapeHtml(raw.slice(last, m.index)).replace(/\n/g, "<br>");
+    const display = Boolean(m[1]);
+    const tex = safeTex(m[1] || m[2] || "");
+    if (tex) {
+      out += `<span class="cn-formula" data-tex="${escapeHtml(tex)}" data-display="${display ? "1" : "0"}" contenteditable="false">${escapeHtml(tex)}</span>`;
+    } else {
+      out += escapeHtml(m[0]);
+    }
+    last = m.index + m[0].length;
+  }
+  out += escapeHtml(raw.slice(last)).replace(/\n/g, "<br>");
+  return out;
+}
+
+function hasDollarFormula(value) {
+  return /\$\$[\s\S]+?\$\$|\$[^$\n]+\$/.test(String(value || ""));
+}
+
+function sanitizeRichHtml(html) {
+  if (typeof DOMParser === "undefined") return String(html || "");
+  const doc = new DOMParser().parseFromString(String(html || ""), "text/html");
+  const allowed = new Set(["P", "DIV", "BR", "SPAN", "B", "STRONG", "I", "EM", "U", "SUP", "SUB", "UL", "OL", "LI", "H1", "H2", "H3"]);
+  const aligns = new Set(["left", "center", "right", "justify", "start", "end"]);
+  function unwrap(child) {
+    const parent = child.parentNode;
+    while (child.firstChild) parent.insertBefore(child.firstChild, child);
+    child.remove();
+    clean(parent);
+  }
+  function clean(node) {
+    [...node.childNodes].forEach((child) => {
+      if (child.nodeType === Node.TEXT_NODE) return;
+      if (child.nodeType !== Node.ELEMENT_NODE) {
+        child.remove();
+        return;
+      }
+      if (child.tagName === "SPAN" && (child.classList.contains("cn-formula") || child.getAttribute("data-tex"))) {
+        const tex = safeTex(child.getAttribute("data-tex") || child.textContent);
+        const display = child.getAttribute("data-display") === "1" ? "1" : "0";
+        if (!tex) {
+          child.remove();
+          return;
+        }
+        while (child.attributes.length) child.removeAttribute(child.attributes[0].name);
+        child.className = "cn-formula";
+        child.setAttribute("data-tex", tex);
+        child.setAttribute("data-display", display);
+        child.setAttribute("contenteditable", "false");
+        child.textContent = tex;
+        return;
+      }
+      if (!allowed.has(child.tagName) || child.tagName === "SPAN") {
+        unwrap(child);
+        return;
+      }
+      const align = (child.style?.textAlign || "").toLowerCase();
+      while (child.attributes.length) child.removeAttribute(child.attributes[0].name);
+      if (aligns.has(align)) {
+        child.style.textAlign = align === "start" ? "left" : align === "end" ? "right" : align;
+      }
+      clean(child);
+    });
+  }
+  clean(doc.body);
+  return doc.body.innerHTML;
+}
+
+function normalizeRichText(value) {
+  const raw = String(value || "");
+  if (!looksLikeRichHtml(raw)) return raw.trim();
+  const html = sanitizeRichHtml(raw);
+  return plainTextFromHtml(html) ? html : "";
 }
 
 function questionHasContent(q) {
   const nq = normalizeQuestion(q);
-  return Boolean(nq.text.trim() || nq.imageUrl);
+  return Boolean(plainTextFromHtml(nq.text) || nq.imageUrl);
 }
 
 function formatCountdown(totalSec) {
@@ -1059,18 +1460,62 @@ function shuffleQuestionOptions(question, originalIndex) {
   const q = normalizeQuestion(question);
   const origIdx = typeof q.originalIndex === "number" ? q.originalIndex : originalIndex;
   const originalCorrect = typeof q.originalCorrect === "number" ? q.originalCorrect : q.correct;
+  const originalCorrects = Array.isArray(q.originalCorrects) ? q.originalCorrects : q.corrects;
+  if (q.type === "match") {
+    const rights = q.pairs.map((pair, i) => ({ ...pair.right, pairIndex: i }));
+    return {
+      ...q,
+      originalIndex: origIdx,
+      originalCorrect,
+      originalCorrects,
+      matchRights: shuffleArray(rights),
+      points: questionPoints(q),
+    };
+  }
+  if (q.type === "order") {
+    const seeded = q.items.map((item, i) => ({
+      ...item,
+      originalOptionIndex: typeof item.originalOptionIndex === "number" ? item.originalOptionIndex : i,
+    }));
+    let items = shuffleArray(seeded);
+    let tries = 0;
+    while (tries < 8 && items.every((item, i) => item.originalOptionIndex === i)) {
+      items = shuffleArray(seeded);
+      tries += 1;
+    }
+    return {
+      ...q,
+      originalIndex: origIdx,
+      originalCorrect,
+      originalCorrects,
+      items,
+      points: questionPoints(q),
+    };
+  }
+  if (q.type === "open" || q.options.length < 2) {
+    return {
+      ...q,
+      originalIndex: origIdx,
+      originalCorrect,
+      originalCorrects,
+      points: questionPoints(q),
+    };
+  }
   const order = shuffleArray(q.options.map((_, i) => i));
   const options = order.map((src) => ({
     ...q.options[src],
     originalOptionIndex: typeof q.options[src].originalOptionIndex === "number" ? q.options[src].originalOptionIndex : src,
   }));
   const correct = order.indexOf(q.correct);
+  const corrects = q.type === "multi" ? q.corrects.map((c) => order.indexOf(c)).filter((i) => i >= 0).sort((a, b) => a - b) : [];
   return {
     ...q,
     originalIndex: origIdx,
     originalCorrect,
+    originalCorrects,
     options,
     correct: correct >= 0 ? correct : 0,
+    corrects,
     points: questionPoints(q),
   };
 }
@@ -1387,6 +1832,7 @@ export default function ClassroomApp() {
         setSubjects((subjectsRes.data || []).map(mapSubject));
       } else {
         setSubjects([]);
+        setSaveError("Заах хичээлийн жагсаалт ачаалагдсангүй. Supabase SQL Editor-т supabase-subjects.sql-ийг Run хийнэ үү.");
       }
       if (!grantsRes.error) {
         setRetakeGrants((grantsRes.data || []).map(mapRetakeGrant));
@@ -1940,39 +2386,58 @@ export default function ClassroomApp() {
   async function addSubject(rawName, grade) {
     const name = String(rawName || "").trim();
     const gradeNum = Number(grade);
-    if (!name) return false;
+    if (!name) return { error: "Хичээлийн нэрээ бичнэ үү." };
     if (![6, 7, 8, 9, 10, 11, 12].includes(gradeNum)) {
-      setSaveError("6–12-р анги сонгоно уу.");
-      return false;
+      const message = "6–12-р анги сонгоно уу.";
+      setSaveError(message);
+      return { error: message };
     }
-    if (!teacherUser?.id) {
-      setSaveError("Хичээл үүсгэхийн тулд багшаар нэвтэрнэ үү.");
-      return false;
+    if (!supabase || !teacherUser?.id) {
+      const message = "Хичээл үүсгэхийн тулд багшаар нэвтэрнэ үү.";
+      setSaveError(message);
+      return { error: message };
     }
-    if (subjects.some((s) => s.grade === gradeNum && s.name.toLowerCase() === name.toLowerCase())) {
-      setSaveError("Энэ ангид ийм нэртэй хичээл байна.");
-      return false;
+    if (subjects.some((s) => Number(s.grade) === gradeNum && String(s.name || "").toLowerCase() === name.toLowerCase())) {
+      const message = "Энэ ангид ийм нэртэй хичээл байна.";
+      setSaveError(message);
+      return { error: message };
     }
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from("subjects")
       .insert({ teacher_id: teacherUser.id, name, grade: gradeNum })
       .select()
       .single();
+    if (error && (error.code === "PGRST204" || /column .*grade|grade/i.test(error.message || ""))) {
+      ({ data, error } = await supabase
+        .from("subjects")
+        .insert({ teacher_id: teacherUser.id, name })
+        .select()
+        .single());
+    }
     if (error) {
-      if (error.code === "23505") {
-        setSaveError("Энэ ангид ийм нэртэй хичээл байна.");
-      } else if (error.code === "PGRST204" || /grade/i.test(error.message || "")) {
-        setSaveError("Ангийн багана байхгүй. Supabase SQL Editor-т supabase-subjects-grade.sql-ийг Run хийнэ үү.");
-      } else if (error.code === "42P01" || error.message?.includes("schema cache") || error.message?.includes("subjects")) {
-        setSaveError("Хичээлийн хүснэгт байхгүй. Supabase SQL Editor-т supabase-subjects.sql-ийг Run хийнэ үү.");
-      } else if (error.code === "42501" || error.message?.includes("policy")) {
-        setSaveError("Хичээл үүсгэх эрх хүрэлцэхгүй. Багшаар нэвтэрсэн эсэхээ шалгана уу.");
-      } else {
-        setSaveError("Хичээл үүсгэхэд алдаа гарлаа.");
+      const raw = error.message || "";
+      let message = "Хичээл үүсгэхэд алдаа гарлаа.";
+      if (error.code === "23505" || /subjects_teacher_name_key/i.test(raw)) {
+        const otherGrade = subjects.find((s) => String(s.name || "").toLowerCase() === name.toLowerCase() && Number(s.grade) !== gradeNum);
+        message = otherGrade
+          ? `${otherGrade.grade ? `${otherGrade.grade}-р ангид` : "Өөр ангид"} ижил нэртэй хичээл байна. Өөр ангид нэмэхийн тулд Supabase SQL Editor-т supabase-subjects.sql-ийг дахин Run хийнэ үү.`
+          : "Ижил нэртэй хичээл аль хэдийн байна. Өөр ангид нэмэхийн тулд Supabase SQL Editor-т supabase-subjects.sql-ийг дахин Run хийнэ үү.";
+      } else if (error.code === "42501" || /policy|permission|row-level security/i.test(raw)) {
+        message = "Хичээл үүсгэх эрх хүрэлцэхгүй. Supabase SQL Editor-т supabase-subjects.sql-ийг Run хийнэ үү.";
+      } else if (error.code === "PGRST204" || /column .*grade/i.test(raw)) {
+        message = "Ангийн багана байхгүй. Supabase SQL Editor-т supabase-subjects.sql-ийг Run хийнэ үү.";
+      } else if (error.code === "42P01" || /schema cache/i.test(raw) || /relation .*subjects.* does not exist/i.test(raw)) {
+        message = "Хичээлийн хүснэгт байхгүй. Supabase SQL Editor-т supabase-subjects.sql-ийг Run хийнэ үү.";
       }
-      return false;
+      setSaveError(message);
+      return { error: message };
     }
     setSaveError("");
+    if (!data?.id) {
+      const message = "Хичээл хадгалагдсан эсэхийг шалгаж чадсангүй. Жагсаалтыг дахин ачаална уу.";
+      setSaveError(message);
+      return { error: message };
+    }
     const mapped = mapSubject(data);
     setSubjects((prev) => [...prev, mapped].sort((a, b) => a.createdAt - b.createdAt));
     setLessonForm((f) => ({ ...f, subject: mapped.name, subjectId: mapped.id, grade: mapped.grade ?? null }));
@@ -2181,6 +2646,139 @@ export default function ClassroomApp() {
     });
   }
 
+  function updateQuestionType(idx, type) {
+    setQuizForm((f) => {
+      const questions = f.questions.map((q, i) => (i === idx ? applyQuestionType(normalizeQuestion(q), type) : q));
+      return { ...f, questions };
+    });
+  }
+
+  function toggleQuestionCorrect(qi, oi) {
+    setQuizForm((f) => {
+      const questions = f.questions.map((q, i) => {
+        if (i !== qi) return q;
+        const nq = normalizeQuestion(q);
+        if (nq.type === "multi") {
+          const has = nq.corrects.includes(oi);
+          const corrects = has ? nq.corrects.filter((n) => n !== oi) : [...nq.corrects, oi].sort((a, b) => a - b);
+          return { ...nq, corrects, correct: corrects[0] ?? 0 };
+        }
+        return { ...nq, correct: oi };
+      });
+      return { ...f, questions };
+    });
+  }
+
+  function updateOpenAnswer(qi, ai, value) {
+    setQuizForm((f) => {
+      const questions = f.questions.map((q, i) => {
+        if (i !== qi) return q;
+        const nq = normalizeQuestion(q);
+        const answers = (nq.answers.length ? nq.answers : [""]).map((item, idx) => (idx === ai ? value : item));
+        return { ...nq, answers };
+      });
+      return { ...f, questions };
+    });
+  }
+
+  function addOpenAnswer(qi) {
+    setQuizForm((f) => {
+      const questions = f.questions.map((q, i) => {
+        if (i !== qi) return q;
+        const nq = normalizeQuestion(q);
+        return { ...nq, answers: [...(nq.answers.length ? nq.answers : [""]), ""] };
+      });
+      return { ...f, questions };
+    });
+  }
+
+  function removeOpenAnswer(qi, ai) {
+    setQuizForm((f) => {
+      const questions = f.questions.map((q, i) => {
+        if (i !== qi) return q;
+        const nq = normalizeQuestion(q);
+        const answers = nq.answers.filter((_, idx) => idx !== ai);
+        return { ...nq, answers: answers.length ? answers : [""] };
+      });
+      return { ...f, questions };
+    });
+  }
+
+  function updatePairSide(qi, pi, side, field, value) {
+    setQuizForm((f) => {
+      const questions = f.questions.map((q, i) => {
+        if (i !== qi) return q;
+        const nq = normalizeQuestion(q);
+        const pairs = nq.pairs.map((pair, idx) => {
+          if (idx !== pi) return pair;
+          return { ...pair, [side]: { ...pair[side], [field]: value } };
+        });
+        return { ...nq, pairs };
+      });
+      return { ...f, questions };
+    });
+  }
+
+  function addPair(qi) {
+    setQuizForm((f) => {
+      const questions = f.questions.map((q, i) => {
+        if (i !== qi) return q;
+        const nq = normalizeQuestion(q);
+        if (nq.pairs.length >= 6) return nq;
+        return { ...nq, pairs: [...nq.pairs, emptyPair()] };
+      });
+      return { ...f, questions };
+    });
+  }
+
+  function removePair(qi, pi) {
+    setQuizForm((f) => {
+      const questions = f.questions.map((q, i) => {
+        if (i !== qi) return q;
+        const nq = normalizeQuestion(q);
+        if (nq.pairs.length <= 2) return nq;
+        return { ...nq, pairs: nq.pairs.filter((_, idx) => idx !== pi) };
+      });
+      return { ...f, questions };
+    });
+  }
+
+  function updateOrderItem(qi, ii, field, value) {
+    setQuizForm((f) => {
+      const questions = f.questions.map((q, i) => {
+        if (i !== qi) return q;
+        const nq = normalizeQuestion(q);
+        const items = nq.items.map((item, idx) => (idx === ii ? { ...item, [field]: value } : item));
+        return { ...nq, items };
+      });
+      return { ...f, questions };
+    });
+  }
+
+  function addOrderItem(qi) {
+    setQuizForm((f) => {
+      const questions = f.questions.map((q, i) => {
+        if (i !== qi) return q;
+        const nq = normalizeQuestion(q);
+        if (nq.items.length >= 6) return nq;
+        return { ...nq, items: [...nq.items, emptyOption()] };
+      });
+      return { ...f, questions };
+    });
+  }
+
+  function removeOrderItem(qi, ii) {
+    setQuizForm((f) => {
+      const questions = f.questions.map((q, i) => {
+        if (i !== qi) return q;
+        const nq = normalizeQuestion(q);
+        if (nq.items.length <= 2) return nq;
+        return { ...nq, items: nq.items.filter((_, idx) => idx !== ii) };
+      });
+      return { ...f, questions };
+    });
+  }
+
   function updateOption(qIdx, optIdx, value) {
     setQuizForm((f) => {
       const questions = f.questions.map((q, i) => {
@@ -2225,7 +2823,7 @@ export default function ClassroomApp() {
       (q) =>
         questionHasContent(q) &&
         questionPointsValid(q) &&
-        normalizeQuestion(q).options.every(optionHasContent)
+        questionAnswersValid(q)
     );
   }
 
@@ -2245,11 +2843,30 @@ export default function ClassroomApp() {
       if (!questionPointsValid(q)) {
         hints.push(`Асуулт ${qi + 1}: оноо 1–1000 хооронд оруулна`);
       }
-      nq.options.forEach((opt, oi) => {
-        if (!optionHasContent(opt)) {
-          hints.push(`Асуулт ${qi + 1}: ${LETTERS[oi]} сонголт (текст эсвэл зураг) оруулна`);
+      if (nq.type === "open") {
+        if (!filledOpenAnswers(nq).length) hints.push(`Асуулт ${qi + 1}: задгай хариултын зөв утгыг оруулна`);
+      } else if (nq.type === "boolean") {
+        if (nq.correct !== 0 && nq.correct !== 1) hints.push(`Асуулт ${qi + 1}: Үнэн эсвэл Худал гэж тэмдэглэнэ`);
+      } else if (nq.type === "match") {
+        nq.pairs.forEach((pair, pi) => {
+          if (!optionHasContent(pair.left) || !optionHasContent(pair.right)) {
+            hints.push(`Асуулт ${qi + 1}: ${pi + 1}-р хосын хоёр талыг бөглөнө`);
+          }
+        });
+      } else if (nq.type === "order") {
+        nq.items.forEach((item, ii) => {
+          if (!optionHasContent(item)) hints.push(`Асуулт ${qi + 1}: ${ii + 1}-р эрэмбийн мөрийг бөглөнө`);
+        });
+      } else {
+        nq.options.forEach((opt, oi) => {
+          if (!optionHasContent(opt)) {
+            hints.push(`Асуулт ${qi + 1}: ${LETTERS[oi]} сонголт (текст эсвэл зураг) оруулна`);
+          }
+        });
+        if (nq.type === "multi" && !nq.corrects.length) {
+          hints.push(`Асуулт ${qi + 1}: нэгээс олон зөв хариулт тэмдэглэнэ`);
         }
-      });
+      }
     });
     return hints;
   }
@@ -2357,10 +2974,18 @@ export default function ClassroomApp() {
     const questions = quizForm.questions.map((q) => {
       const nq = normalizeQuestion(q);
       return {
-        text: nq.text,
+        text: normalizeRichText(nq.text),
         imageUrl: nq.imageUrl,
-        options: nq.options.map((o) => ({ text: o.text, imageUrl: o.imageUrl })),
+        type: nq.type,
+        options: nq.type === "open" || nq.type === "match" || nq.type === "order" ? [] : nq.options.map((o) => ({ text: nq.type === "boolean" ? o.text : normalizeRichText(o.text), imageUrl: o.imageUrl })),
         correct: nq.correct,
+        corrects: nq.corrects,
+        answers: nq.type === "open" ? filledOpenAnswers(nq) : [],
+        pairs: nq.type === "match" ? nq.pairs.map((pair) => ({
+          left: { text: normalizeRichText(pair.left.text), imageUrl: pair.left.imageUrl },
+          right: { text: normalizeRichText(pair.right.text), imageUrl: pair.right.imageUrl },
+        })) : [],
+        items: nq.type === "order" ? nq.items.map((item) => ({ text: normalizeRichText(item.text), imageUrl: item.imageUrl })) : [],
         points: nq.points,
       };
     });
@@ -2808,14 +3433,14 @@ export default function ClassroomApp() {
       (activeQuiz.questions || []).map(normalizeQuestion),
       sourceQuiz?.questions || activeQuiz.questions
     );
-    if (!force && !questions.every((_, i) => quizAnswers[i] !== undefined)) return;
+    if (!force && !questions.every((q, i) => isQuestionAnswered(q, quizAnswers[i]))) return;
 
     submittingQuizRef.current = true;
     const priorAttempts = studentAttemptsForQuiz(attempts, activeQuiz, studentSession, studentName);
     const isRetake = priorAttempts.length > 0;
     let score = 0;
     questions.forEach((q, i) => {
-      if (quizAnswers[i] === q.correct) score += questionPoints(q);
+      if (isQuestionCorrect(q, quizAnswers[i])) score += questionPoints(q);
     });
     const total = quizTotalPoints(questions);
     const details = buildAttemptDetails(questions, quizAnswers);
@@ -3142,6 +3767,53 @@ export default function ClassroomApp() {
           outline: none;
           border-color: #24478F;
         }
+        .cn-rich { font-size: 0.875rem; line-height: 1.55; word-break: break-word; }
+        .cn-rich p, .cn-rich div { margin: 0.15rem 0; }
+        .cn-rich ul { list-style: disc; padding-left: 1.25rem; margin: 0.25rem 0; }
+        .cn-rich ol { list-style: decimal; padding-left: 1.25rem; margin: 0.25rem 0; }
+        .cn-rich li { margin: 0.1rem 0; }
+        .cn-rich-editor {
+          min-height: 7.5rem;
+          max-height: 22rem;
+          overflow-y: auto;
+          padding: 0.55rem 0.75rem;
+          background: #FFFFFF;
+        }
+        .cn-rich-editor:focus { outline: none; }
+        .cn-rich-editor.compact {
+          min-height: 4.25rem;
+          max-height: 12rem;
+        }
+        .cn-rich-tool {
+          width: 28px;
+          height: 28px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          border-radius: 8px;
+          color: #334155;
+        }
+        .cn-rich-tool:hover { background: #EAF0FB; color: #1D4ED8; }
+        .cn-rich-tool.active { background: #EAEFF8; color: #24478F; }
+        .cn-rich-box:focus-within { border-color: #24478F; }
+        .cn-formula { display: inline-block; max-width: 100%; vertical-align: middle; padding: 0 2px; }
+        .cn-formula[data-display="1"] { display: block; text-align: center; margin: 0.45rem 0; }
+        .cn-formula .katex { font-size: 1.05em; }
+        .cn-rich sup, .cn-rich sub { font-size: 0.75em; }
+        .cn-formula-panel {
+          border-top: 1px solid #E6EAF2;
+          background: #F8FAFC;
+          padding: 10px;
+        }
+        .cn-formula-chip {
+          border: 1px solid #D5DCE8;
+          background: #FFFFFF;
+          border-radius: 8px;
+          padding: 2px 8px;
+          font-size: 12px;
+          color: #334155;
+        }
+        .cn-formula-chip:hover { border-color: #24478F; color: #24478F; }
         .cn-option {
           border: 1px solid #D5DCE8;
           background: #FFFFFF;
@@ -3372,6 +4044,17 @@ export default function ClassroomApp() {
               quizForm={quizForm}
               setQuizForm={setQuizForm}
               updateQuestion={updateQuestion}
+              updateQuestionType={updateQuestionType}
+              toggleQuestionCorrect={toggleQuestionCorrect}
+              updateOpenAnswer={updateOpenAnswer}
+              addOpenAnswer={addOpenAnswer}
+              removeOpenAnswer={removeOpenAnswer}
+              updatePairSide={updatePairSide}
+              addPair={addPair}
+              removePair={removePair}
+              updateOrderItem={updateOrderItem}
+              addOrderItem={addOrderItem}
+              removeOrderItem={removeOrderItem}
               updateOption={updateOption}
               updateOptionImage={updateOptionImage}
               uploadQuizImage={uploadQuizImage}
@@ -4654,7 +5337,8 @@ function BackRow({ onBack, title }) {
 }
 
 function SubjectSelect({ subjects = [], value, onChange }) {
-  const names = subjects.map((s) => s.name);
+  const options = [...subjects].sort((a, b) => (Number(a.grade) || 99) - (Number(b.grade) || 99) || String(a.name || "").localeCompare(String(b.name || ""), "mn"));
+  const names = options.map((s) => s.name);
   const extra = value && !names.includes(value) ? [value] : [];
   return (
     <select
@@ -4662,9 +5346,11 @@ function SubjectSelect({ subjects = [], value, onChange }) {
       value={value || ""}
       onChange={(e) => onChange(e.target.value)}
     >
-      <option value="">{names.length ? "Хичээл сонгоно уу" : "Эхлээд хичээл үүсгэнэ үү"}</option>
-      {names.map((n) => (
-        <option key={n} value={n}>{n}</option>
+      <option value="">{options.length ? "Хичээл сонгоно уу" : "Эхлээд хичээл үүсгэнэ үү"}</option>
+      {options.map((s) => (
+        <option key={s.id || `${s.grade}-${s.name}`} value={s.name}>
+          {s.grade ? `${s.grade}-р · ` : ""}{s.name}
+        </option>
       ))}
       {extra.map((n) => (
         <option key={`extra-${n}`} value={n}>{n}</option>
@@ -5087,6 +5773,7 @@ function LessonBuilder({
   const [subgroupParentId, setSubgroupParentId] = useState(null);
   const [folderDraft, setFolderDraft] = useState("");
   const [addingSubject, setAddingSubject] = useState(false);
+  const [subjectError, setSubjectError] = useState("");
   const [previewId, setPreviewId] = useState(null);
   const [fileError, setFileError] = useState("");
   const fileInputRef = useRef(null);
@@ -5143,14 +5830,24 @@ function LessonBuilder({
     e?.preventDefault();
     if (!subjectName.trim() || addingSubject) return;
     setAddingSubject(true);
-    const created = await addSubject?.(subjectName, addGrade);
-    setAddingSubject(false);
+    setSubjectError("");
+    let created = null;
+    try {
+      created = await addSubject?.(subjectName, addGrade);
+    } catch {
+      created = { error: "Хичээл үүсгэхэд алдаа гарлаа." };
+    } finally {
+      setAddingSubject(false);
+    }
     if (created?.id) {
       setSubjectName("");
+      setSubjectError("");
       setSelectedSubjectId(created.id);
       setSelectedGroupId(null);
-      setLessonForm((f) => ({ ...f, subject: created.name, subjectId: created.id, grade: created.grade ?? null, groupId: null }));
+      setLessonForm((f) => ({ ...f, subject: created.name, subjectId: created.id, grade: created.grade ?? addGrade, groupId: null }));
+      return;
     }
+    setSubjectError(created?.error || "Хичээл үүсгэхэд алдаа гарлаа.");
   }
 
   async function handleAddGroup(e) {
@@ -5428,24 +6125,32 @@ function LessonBuilder({
                 className="cn-input flex-1 min-w-0 px-3 py-2 text-sm"
                 placeholder="Жишээ: Математик"
                 value={subjectName}
-                onChange={(e) => setSubjectName(e.target.value)}
+                onChange={(e) => {
+                  setSubjectName(e.target.value);
+                  if (subjectError) setSubjectError("");
+                }}
                 maxLength={80}
               />
               <button
                 type="submit"
                 disabled={!subjectName.trim() || addingSubject}
-                className="cn-btn-primary rounded-md px-3 py-2 text-sm font-medium disabled:opacity-40 shrink-0"
-                title="Нэмэх"
+                className="cn-btn-primary rounded-md px-3 py-2 text-sm font-medium disabled:opacity-40 shrink-0 inline-flex items-center gap-1.5"
               >
                 {addingSubject ? <Loader2 size={15} className="animate-spin" /> : <Plus size={15} />}
+                Нэмэх
               </button>
             </div>
+            {subjectError ? (
+              <p className="text-xs" style={{ color: "#9A3324" }}>{subjectError}</p>
+            ) : (
+              <p className="text-xs" style={{ color: "#64748B" }}>Ангиа сонгоод заах хичээлийнхээ нэрийг бичээд Нэмэх дарна.</p>
+            )}
           </form>
           <div className="space-y-4">
             {subjectGrades.map((grade) => {
               const group = subjects
                 .filter((s) => s.grade === grade)
-                .sort((a, b) => a.name.localeCompare(b.name, "mn"));
+                .sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), "mn"));
               return (
                 <div key={grade}>
                   <div className="flex items-center justify-between mb-1.5 gap-2">
@@ -5762,7 +6467,38 @@ function LessonBuilder({
           </button>
             </>
           ) : (
-            <p className="text-sm" style={{ color: "#64748B" }}>Зүүн жагсаалтаас хичээл сонгоод материал нэмнэ.</p>
+            <>
+            <p className="text-sm mb-3" style={{ color: "#64748B" }}>
+              Ангиа сонгоод заах хичээлийнхээ нэрийг бичээд Хичээл нэмэх дарна.
+            </p>
+            <form onSubmit={handleAddSubject} className="flex flex-col sm:flex-row gap-2">
+              <select
+                className="cn-select px-3 py-2 text-sm"
+                value={addGrade}
+                onChange={(e) => setAddGrade(Number(e.target.value))}
+              >
+                {subjectGrades.map((grade) => (
+                  <option key={grade} value={grade}>{grade}-р анги</option>
+                ))}
+              </select>
+              <input
+                className="cn-input flex-1 px-3 py-2 text-sm"
+                placeholder="Хичээлийн нэр. Жишээ: Физикт"
+                value={subjectName}
+                onChange={(e) => setSubjectName(e.target.value)}
+                maxLength={80}
+              />
+              <button
+                type="submit"
+                disabled={!subjectName.trim() || addingSubject}
+                className="cn-btn-primary rounded-md px-4 py-2 text-sm font-medium disabled:opacity-40 inline-flex items-center justify-center gap-1.5"
+              >
+                {addingSubject ? <Loader2 size={15} className="animate-spin" /> : <Plus size={15} />}
+                Хичээл нэмэх
+              </button>
+            </form>
+            {subjectError ? <p className="text-xs mt-2" style={{ color: "#9A3324" }}>{subjectError}</p> : null}
+            </>
           )}
         </section>
 
@@ -5862,6 +6598,299 @@ function LessonBuilder({
   );
 }
 
+function editorHtml(value) {
+  const raw = String(value || "");
+  if (!raw) return "";
+  if (looksLikeRichHtml(raw)) return sanitizeRichHtml(raw);
+  if (hasDollarFormula(raw)) return dollarsToFormulaHtml(raw);
+  return escapeHtml(raw).replace(/\n/g, "<br>");
+}
+
+const RICH_TEXT_TOOLS = [
+  { cmd: "bold", icon: Bold, title: "Тод" },
+  { cmd: "italic", icon: Italic, title: "Налуу" },
+  { cmd: "underline", icon: Underline, title: "Доогуур зураас" },
+  { cmd: "superscript", icon: Superscript, title: "Дээд индекс" },
+  { cmd: "subscript", icon: Subscript, title: "Доод индекс" },
+  { cmd: "justifyLeft", icon: AlignLeft, title: "Зүүн зэрэгцүүлэх" },
+  { cmd: "justifyCenter", icon: AlignCenter, title: "Голлуулах" },
+  { cmd: "justifyRight", icon: AlignRight, title: "Баруун зэрэгцүүлэх" },
+  { cmd: "justifyFull", icon: AlignJustify, title: "Хоёр тал тэгшлэх" },
+  { cmd: "insertUnorderedList", icon: List, title: "Цэгтэй жагсаалт" },
+  { cmd: "insertOrderedList", icon: ListOrdered, title: "Дугаартай жагсаалт" },
+];
+
+const FORMULA_TEMPLATES = [
+  { label: "Бутархай", tex: "\\frac{a}{b}" },
+  { label: "Зэрэг", tex: "x^{2}" },
+  { label: "Индекс", tex: "x_{1}" },
+  { label: "Язгуур", tex: "\\sqrt{x}" },
+  { label: "Вектор", tex: "\\vec{F}" },
+  { label: "Интеграл", tex: "\\int_{a}^{b}" },
+  { label: "Нийлбэр", tex: "\\sum_{i=1}^{n}" },
+  { label: "Хязгаар", tex: "\\lim_{x \\to 0}" },
+];
+
+const FORMULA_SYMBOLS = ["+", "−", "×", "÷", "=", "≠", "≈", "≤", "≥", "±", "√", "∑", "∫", "∞", "π", "α", "β", "γ", "θ", "λ", "μ", "Δ", "Ω", "°", "·"];
+
+const FORMULA_EXAMPLES = [
+  { label: "F = ma", tex: "F = ma" },
+  { label: "v = s/t", tex: "v = \\frac{s}{t}" },
+  { label: "E = mc²", tex: "E = mc^{2}" },
+  { label: "p = mv", tex: "p = mv" },
+  { label: "U = IR", tex: "U = IR" },
+  { label: "W = Fs", tex: "W = Fs" },
+];
+
+function FormulaDialog({ onClose, onInsert }) {
+  const [tex, setTex] = useState("\\frac{a}{b}");
+  const [display, setDisplay] = useState(false);
+  const preview = renderKatex(tex || "\\,", display);
+
+  function addPiece(piece) {
+    setTex((prev) => `${prev}${piece}`);
+  }
+
+  return (
+    <div className="cn-formula-panel">
+      <div className="flex items-center justify-between gap-2 mb-2">
+        <div className="text-xs font-semibold" style={{ color: "#24478F" }}>Математик, физикийн томьёо</div>
+        <button type="button" className="text-xs underline" style={{ color: "#64748B" }} onClick={onClose}>Хаах</button>
+      </div>
+      <div className="flex flex-wrap gap-1 mb-2">
+        {FORMULA_TEMPLATES.map((item) => (
+          <button key={item.label} type="button" className="cn-formula-chip" onClick={() => setTex(item.tex)}>{item.label}</button>
+        ))}
+      </div>
+      <div className="flex flex-wrap gap-1 mb-2">
+        {FORMULA_EXAMPLES.map((item) => (
+          <button key={item.label} type="button" className="cn-formula-chip" onClick={() => setTex(item.tex)}>{item.label}</button>
+        ))}
+      </div>
+      <div className="flex flex-wrap gap-1 mb-2">
+        {FORMULA_SYMBOLS.map((sym) => (
+          <button key={sym} type="button" className="cn-formula-chip" onClick={() => addPiece(sym)}>{sym}</button>
+        ))}
+      </div>
+      <textarea
+        className="cn-textarea w-full px-3 py-2 text-sm mb-2"
+        rows={2}
+        value={tex}
+        onChange={(e) => setTex(e.target.value)}
+        placeholder="Жишээ: \\frac{1}{2}mv^{2}"
+      />
+      <div className="rounded-md px-3 py-2 mb-2 min-h-[2.5rem]" style={{ background: "#FFFFFF", border: "1px solid #E6EAF2" }} dangerouslySetInnerHTML={{ __html: preview }} />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <label className="flex items-center gap-1.5 text-xs" style={{ color: "#64748B" }}>
+          <input type="checkbox" checked={display} onChange={(e) => setDisplay(e.target.checked)} />
+          Тусдаа мөрөнд голлуулах
+        </label>
+        <button
+          type="button"
+          className="cn-btn-primary rounded-md px-3 py-1.5 text-xs font-medium"
+          onClick={() => {
+            const next = safeTex(tex);
+            if (next) onInsert(next, display);
+          }}
+        >
+          Оруулах
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function RichHtml({ html, className = "" }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    renderFormulasIn(ref.current);
+  }, [html]);
+  return <div ref={ref} className={"cn-rich " + className} dangerouslySetInnerHTML={{ __html: html }} />;
+}
+
+function MathText({ text, className = "" }) {
+  const raw = String(text || "");
+  if (!raw) return null;
+  if (looksLikeRichHtml(raw)) return <RichHtml html={sanitizeRichHtml(raw)} className={className} />;
+  if (hasDollarFormula(raw)) return <RichHtml html={dollarsToFormulaHtml(raw)} className={className} />;
+  return <span className={className} style={{ whiteSpace: "pre-wrap" }}>{raw}</span>;
+}
+
+function RichTextView({ html, className = "" }) {
+  const raw = String(html || "");
+  if (!plainTextFromHtml(raw) && !hasDollarFormula(raw)) return null;
+  return <MathText text={raw} className={className} />;
+}
+
+function convertDollarNodes(root) {
+  if (!root) return;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  nodes.forEach((node) => {
+    if (node.parentElement?.closest(".cn-formula")) return;
+    if (!hasDollarFormula(node.nodeValue || "")) return;
+    const wrap = document.createElement("span");
+    wrap.innerHTML = dollarsToFormulaHtml(node.nodeValue);
+    node.replaceWith(...wrap.childNodes);
+  });
+}
+
+function RichTextEditor({ value, onChange, placeholder, compact }) {
+  const ref = useRef(null);
+  const emitted = useRef(value || "");
+  const [blank, setBlank] = useState(() => !plainTextFromHtml(value) && !hasDollarFormula(value));
+  const [active, setActive] = useState({});
+  const [formulaOpen, setFormulaOpen] = useState(false);
+
+  function paint(next) {
+    const el = ref.current;
+    if (!el) return;
+    el.innerHTML = editorHtml(next);
+    renderFormulasIn(el);
+    emitted.current = next || "";
+    setBlank(!plainTextFromHtml(next) && !hasDollarFormula(next));
+  }
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || el.dataset.ready === "1") return;
+    el.dataset.ready = "1";
+    paint(value);
+  }, [value]);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || el.dataset.ready !== "1") return;
+    if (value === emitted.current) return;
+    if (document.activeElement === el) return;
+    paint(value);
+  }, [value]);
+
+  function refreshState() {
+    const next = {};
+    RICH_TEXT_TOOLS.forEach((tool) => {
+      try {
+        next[tool.cmd] = document.queryCommandState(tool.cmd);
+      } catch {
+        next[tool.cmd] = false;
+      }
+    });
+    setActive(next);
+  }
+
+  function emit() {
+    const el = ref.current;
+    if (!el) return;
+    const html = sanitizeRichHtml(el.innerHTML);
+    const stored = plainTextFromHtml(html) || hasDollarFormula(html) ? html : "";
+    emitted.current = stored;
+    setBlank(!stored);
+    onChange(stored);
+    refreshState();
+  }
+
+  function run(command) {
+    ref.current?.focus();
+    document.execCommand(command, false, null);
+    emit();
+  }
+
+  function insertFormula(tex, display) {
+    const el = ref.current;
+    if (!el) return;
+    el.focus();
+    const html = `<span class="cn-formula" data-tex="${escapeHtml(tex)}" data-display="${display ? "1" : "0"}" contenteditable="false">${escapeHtml(tex)}</span>&nbsp;`;
+    document.execCommand("insertHTML", false, html);
+    renderFormulasIn(el);
+    setFormulaOpen(false);
+    emit();
+  }
+
+  function onPaste(e) {
+    e.preventDefault();
+    const html = e.clipboardData?.getData("text/html") || "";
+    const text = e.clipboardData?.getData("text/plain") || "";
+    if (html && looksLikeRichHtml(html)) {
+      document.execCommand("insertHTML", false, sanitizeRichHtml(html));
+    } else if (hasDollarFormula(text)) {
+      document.execCommand("insertHTML", false, dollarsToFormulaHtml(text));
+    } else {
+      document.execCommand("insertText", false, text);
+    }
+    renderFormulasIn(ref.current);
+    emit();
+  }
+
+  function onBlur() {
+    const el = ref.current;
+    if (!el) return;
+    convertDollarNodes(el);
+    renderFormulasIn(el);
+    emit();
+  }
+
+  return (
+    <div className={"cn-rich-box rounded-[10px]" + (compact ? "" : " mb-2")} style={{ border: "1px solid #D5DCE8", background: "#FFFFFF" }}>
+      <div className="flex flex-wrap items-center gap-0.5 px-1.5 py-1" style={{ borderBottom: "1px solid #E6EAF2", background: "#F8FAFC" }}>
+        {RICH_TEXT_TOOLS.map((tool) => {
+          const Icon = tool.icon;
+          return (
+            <button
+              key={tool.cmd}
+              type="button"
+              title={tool.title}
+              className={"cn-rich-tool" + (active[tool.cmd] ? " active" : "")}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => run(tool.cmd)}
+            >
+              <Icon size={14} />
+            </button>
+          );
+        })}
+        <button
+          type="button"
+          title="Томьёо оруулах"
+          className={"cn-rich-tool" + (formulaOpen ? " active" : "")}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => setFormulaOpen((v) => !v)}
+        >
+          <Sigma size={14} />
+        </button>
+        <span className="mx-1 h-4 w-px" style={{ background: "#D5DCE8" }} />
+        <button type="button" title="Буцаах" className="cn-rich-tool" onMouseDown={(e) => e.preventDefault()} onClick={() => run("undo")}>
+          <Undo2 size={14} />
+        </button>
+        <button type="button" title="Дахих" className="cn-rich-tool" onMouseDown={(e) => e.preventDefault()} onClick={() => run("redo")}>
+          <Redo2 size={14} />
+        </button>
+      </div>
+      {formulaOpen ? <FormulaDialog onClose={() => setFormulaOpen(false)} onInsert={insertFormula} /> : null}
+      <div className="relative">
+        {blank ? (
+          <div className="pointer-events-none absolute left-3 top-2 text-sm" style={{ color: "#94A3B8" }}>
+            {placeholder}
+          </div>
+        ) : null}
+        <div
+          ref={ref}
+          className={"cn-rich cn-rich-editor" + (compact ? " compact" : "")}
+          contentEditable
+          role="textbox"
+          aria-multiline="true"
+          suppressContentEditableWarning
+          onInput={emit}
+          onPaste={onPaste}
+          onBlur={onBlur}
+          onKeyUp={refreshState}
+          onMouseUp={refreshState}
+          onFocus={refreshState}
+        />
+      </div>
+    </div>
+  );
+}
+
 function QuizImageField({ imageUrl, onUploaded, onClear, uploadFn, compact }) {
   const inputRef = useRef(null);
   const [busy, setBusy] = useState(false);
@@ -5921,6 +6950,17 @@ function QuizBuilder({
   quizForm,
   setQuizForm,
   updateQuestion,
+  updateQuestionType,
+  toggleQuestionCorrect,
+  updateOpenAnswer,
+  addOpenAnswer,
+  removeOpenAnswer,
+  updatePairSide,
+  addPair,
+  removePair,
+  updateOrderItem,
+  addOrderItem,
+  removeOrderItem,
   updateOption,
   updateOptionImage,
   uploadQuizImage,
@@ -5973,7 +7013,7 @@ function QuizBuilder({
         return;
       }
       const normalized = parsed.questions.map(normalizeQuestion);
-      const incomplete = normalized.filter((q) => !questionHasContent(q) || !q.options.every(optionHasContent)).length;
+      const incomplete = normalized.filter((q) => !questionHasContent(q) || !questionAnswersValid(q)).length;
       setQuizForm((f) => ({
         title: parsed.title || f.title,
         subject: parsed.subject || f.subject,
@@ -6234,11 +7274,10 @@ function QuizBuilder({
                         </button>
                       </div>
                     </div>
-                    <input
-                      className="cn-input w-full px-3 py-2 text-sm mb-2"
-                      placeholder="Асуултын текст (эсвэл зөвхөн зураг)"
+                    <RichTextEditor
                       value={nq.text}
-                      onChange={(e) => updateQuestion(qi, "text", e.target.value)}
+                      placeholder="Асуултын текст. Томьёог Σ товчоор оруулна. Enter — шинэ мөр."
+                      onChange={(html) => updateQuestion(qi, "text", html)}
                     />
                     <QuizImageField
                       imageUrl={nq.imageUrl}
@@ -6246,29 +7285,143 @@ function QuizBuilder({
                       onUploaded={(url) => updateQuestion(qi, "imageUrl", url)}
                       onClear={() => updateQuestion(qi, "imageUrl", "")}
                     />
+                    <div className="mt-2 mb-2">
+                      <label className="text-xs font-medium block mb-1" style={{ color: "#64748B" }}>Хариултын төрөл</label>
+                      <select
+                        className="cn-select w-full px-3 py-2 text-sm"
+                        value={nq.type}
+                        onChange={(e) => updateQuestionType(qi, e.target.value)}
+                      >
+                        {QUESTION_TYPES.map((item) => (
+                          <option key={item.id} value={item.id}>{item.label}</option>
+                        ))}
+                      </select>
+                    </div>
+                    {nq.type === "boolean" ? (
+                      <div className="grid grid-cols-2 gap-2 mt-2">
+                        {["Үнэн", "Худал"].map((label, oi) => (
+                          <button
+                            key={label}
+                            type="button"
+                            onClick={() => toggleQuestionCorrect(qi, oi)}
+                            className="rounded-md px-3 py-2 text-sm font-medium"
+                            style={{
+                              border: "1.5px solid " + (nq.correct === oi ? "#2F6F4E" : "#D5DCE8"),
+                              background: nq.correct === oi ? "#E4F0E9" : "#FFFFFF",
+                              color: nq.correct === oi ? "#2F6F4E" : "#334155",
+                            }}
+                          >
+                            {label}{nq.correct === oi ? " · зөв" : ""}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                    {nq.type === "open" ? (
+                      <div className="mt-2 space-y-2">
+                        <p className="text-xs" style={{ color: "#64748B" }}>
+                          Сурагчийн бичсэн хариулт эдгээрийн аль нэгтэй таарвал зөв гэж тооцно. Том, жижиг үсэг ялгахгүй.
+                        </p>
+                        {(nq.answers.length ? nq.answers : [""]).map((answer, ai) => (
+                          <div key={ai} className="flex items-center gap-2">
+                            <input
+                              className="cn-input flex-1 px-3 py-2 text-sm"
+                              placeholder="Зөв хариулт"
+                              value={answer}
+                              onChange={(e) => updateOpenAnswer(qi, ai, e.target.value)}
+                            />
+                            <button type="button" onClick={() => removeOpenAnswer(qi, ai)} style={{ color: "#9A3324" }} title="Хасах">
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
+                        ))}
+                        <button type="button" onClick={() => addOpenAnswer(qi)} className="cn-btn-secondary rounded-md px-3 py-1.5 text-xs">
+                          Өөр зөв хувилбар нэмэх
+                        </button>
+                      </div>
+                    ) : null}
+                    {nq.type === "match" ? (
+                      <div className="mt-2 space-y-3">
+                        <p className="text-xs" style={{ color: "#64748B" }}>
+                          Зүүн талын мөр бүрт баруун талын зөв харгалзах утгыг бичнэ. Сурагчид баруун тал холилдож харагдана.
+                        </p>
+                        {nq.pairs.map((pair, pi) => (
+                          <div key={pi} className="rounded-md p-2" style={{ border: "1px solid #E6EAF2" }}>
+                            <div className="flex items-center justify-between mb-1">
+                              <span className="text-xs font-semibold" style={{ color: "#24478F" }}>Хос {pi + 1}</span>
+                              <button type="button" onClick={() => removePair(qi, pi)} disabled={nq.pairs.length <= 2} className="disabled:opacity-30" style={{ color: "#9A3324" }}>
+                                <Trash2 size={14} />
+                              </button>
+                            </div>
+                            <div className="grid sm:grid-cols-2 gap-2">
+                              <div>
+                                <div className="text-xs mb-1" style={{ color: "#64748B" }}>Зүүн</div>
+                                <RichTextEditor compact value={pair.left.text} placeholder="Зүүн тал" onChange={(html) => updatePairSide(qi, pi, "left", "text", html)} />
+                                <QuizImageField compact imageUrl={pair.left.imageUrl} uploadFn={uploadQuizImage} onUploaded={(url) => updatePairSide(qi, pi, "left", "imageUrl", url)} onClear={() => updatePairSide(qi, pi, "left", "imageUrl", "")} />
+                              </div>
+                              <div>
+                                <div className="text-xs mb-1" style={{ color: "#64748B" }}>Баруун</div>
+                                <RichTextEditor compact value={pair.right.text} placeholder="Баруун тал" onChange={(html) => updatePairSide(qi, pi, "right", "text", html)} />
+                                <QuizImageField compact imageUrl={pair.right.imageUrl} uploadFn={uploadQuizImage} onUploaded={(url) => updatePairSide(qi, pi, "right", "imageUrl", url)} onClear={() => updatePairSide(qi, pi, "right", "imageUrl", "")} />
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                        <button type="button" onClick={() => addPair(qi)} disabled={nq.pairs.length >= 6} className="cn-btn-secondary rounded-md px-3 py-1.5 text-xs disabled:opacity-40">
+                          Хос нэмэх
+                        </button>
+                      </div>
+                    ) : null}
+                    {nq.type === "order" ? (
+                      <div className="mt-2 space-y-3">
+                        <p className="text-xs" style={{ color: "#64748B" }}>
+                          Мөрүүдийг дээрээс доош зөв дарааллаар бичнэ. Сурагчид энэ дараалал холилдож харагдана.
+                        </p>
+                        {nq.items.map((item, ii) => (
+                          <div key={ii} className="rounded-md p-2" style={{ border: "1px solid #E6EAF2" }}>
+                            <div className="flex items-center justify-between mb-1">
+                              <span className="text-xs font-semibold" style={{ color: "#24478F" }}>{ii + 1}-р байр</span>
+                              <button type="button" onClick={() => removeOrderItem(qi, ii)} disabled={nq.items.length <= 2} className="disabled:opacity-30" style={{ color: "#9A3324" }}>
+                                <Trash2 size={14} />
+                              </button>
+                            </div>
+                            <RichTextEditor compact value={item.text} placeholder={`${ii + 1}-р байрны утга`} onChange={(html) => updateOrderItem(qi, ii, "text", html)} />
+                            <QuizImageField compact imageUrl={item.imageUrl} uploadFn={uploadQuizImage} onUploaded={(url) => updateOrderItem(qi, ii, "imageUrl", url)} onClear={() => updateOrderItem(qi, ii, "imageUrl", "")} />
+                          </div>
+                        ))}
+                        <button type="button" onClick={() => addOrderItem(qi)} disabled={nq.items.length >= 6} className="cn-btn-secondary rounded-md px-3 py-1.5 text-xs disabled:opacity-40">
+                          Мөр нэмэх
+                        </button>
+                      </div>
+                    ) : null}
+                    {nq.type === "single" || nq.type === "multi" ? (
                     <div className="grid sm:grid-cols-2 gap-3 mt-2">
-                      {nq.options.map((opt, oi) => (
+                      {nq.options.map((opt, oi) => {
+                        const marked = nq.type === "multi" ? nq.corrects.includes(oi) : nq.correct === oi;
+                        return (
                         <div key={oi} className="rounded-md p-2" style={{ border: "1px solid #E6EAF2" }}>
                           <div className="flex items-center gap-2 mb-1">
                             <button
-                              onClick={() => updateQuestion(qi, "correct", oi)}
-                              title="Зөв хариулт болгох"
+                              onClick={() => toggleQuestionCorrect(qi, oi)}
+                              title={nq.type === "multi" ? "Зөв хариултад нэмэх эсвэл хасах" : "Зөв хариулт болгох"}
                               className="shrink-0 w-6 h-6 rounded-full flex items-center justify-center text-xs font-semibold"
                               style={{
-                                border: "1.5px solid " + (nq.correct === oi ? "#2F6F4E" : "#D5DCE8"),
-                                background: nq.correct === oi ? "#E4F0E9" : "#FFFFFF",
-                                color: nq.correct === oi ? "#2F6F4E" : "#64748B",
+                                border: "1.5px solid " + (marked ? "#2F6F4E" : "#D5DCE8"),
+                                background: marked ? "#E4F0E9" : "#FFFFFF",
+                                color: marked ? "#2F6F4E" : "#64748B",
                               }}
                             >
                               {LETTERS[oi]}
                             </button>
-                            <input
-                              className="cn-input flex-1 px-3 py-1.5 text-sm"
-                              placeholder={`Сонголт ${LETTERS[oi]} (эсвэл зураг)`}
-                              value={opt.text}
-                              onChange={(e) => updateOption(qi, oi, e.target.value)}
-                            />
+                            <span className="text-xs font-semibold" style={{ color: marked ? "#2F6F4E" : "#64748B" }}>
+                              Сонголт {LETTERS[oi]}{marked ? " · зөв" : ""}
+                            </span>
                           </div>
+                          <RichTextEditor
+                            compact
+                            value={opt.text}
+                            placeholder={`Сонголт ${LETTERS[oi]}. Томьёог Σ товчоор оруулна.`}
+                            onChange={(html) => updateOption(qi, oi, html)}
+                          />
                           <QuizImageField
                             compact
                             imageUrl={opt.imageUrl}
@@ -6277,8 +7430,10 @@ function QuizBuilder({
                             onClear={() => updateOptionImage(qi, oi, "")}
                           />
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
+                    ) : null}
                   </div>
                 );
               })}
@@ -6314,7 +7469,7 @@ function QuizBuilder({
                     {quizFormMissingHints.length > 8 ? <li>… болон бусад</li> : null}
                   </ul>
                   <p className="mt-2" style={{ color: "#64748B" }}>
-                    Асуулт бүрт А, Б, В, Г <strong>дөрвөн сонголт</strong> бүгд текст эсвэл зурагтай байх ёстой. Асуулт бүрт оноо өгнө.
+                    Нэг болон олон хариулттай асуултад А, Б, В, Г сонголт бөглөнө. Харгалзуулахад хос бүрийн хоёр талыг, эрэмбэлэхэд мөрүүдийг зөв дарааллаар бичнэ. Асуулт бүрт оноо өгнө.
                   </p>
                 </div>
               )}
@@ -6388,8 +7543,11 @@ function AttemptBreakdown({ details }) {
         return (
           <div key={`${d.originalIndex ?? i}-${i}`} className="rounded-md p-3" style={{ background: "#FFFFFF", border: "1px solid #E6EAF2" }}>
             <div className="flex flex-wrap items-start justify-between gap-2 mb-1">
-              <div className="text-sm font-medium min-w-0">
-                {num}. {d.text || (d.imageUrl ? "Зургийг харна уу" : "Асуулт")}
+              <div className="text-sm font-medium min-w-0 flex items-start gap-1.5">
+                <span className="shrink-0">{num}.</span>
+                <div className="min-w-0 flex-1">
+                  {d.text ? <RichTextView html={d.text} /> : (d.imageUrl ? "Зургийг харна уу" : "Асуулт")}
+                </div>
               </div>
               <span
                 className="shrink-0 text-xs font-semibold px-2 py-0.5 rounded inline-flex items-center gap-1"
@@ -6416,7 +7574,7 @@ function AttemptBreakdown({ details }) {
                 ) : (
                   <span style={{ color }}>
                     {d.chosenLabel ? `${d.chosenLabel}) ` : ""}
-                    {d.chosenText || (d.chosenImageUrl ? "Зураг" : "—")}
+                    {d.chosenText ? <MathText text={d.chosenText} /> : (d.chosenImageUrl ? "Зураг" : "—")}
                   </span>
                 )}
                 {d.chosenImageUrl ? (
@@ -6433,7 +7591,7 @@ function AttemptBreakdown({ details }) {
                 Зөв хариулт:{" "}
                 <span style={{ color: "#2F6F4E" }}>
                   {d.correctLabel ? `${d.correctLabel}) ` : ""}
-                  {d.correctText || (d.correctImageUrl ? "Зураг" : "—")}
+                    {d.correctText ? <MathText text={d.correctText} /> : (d.correctImageUrl ? "Зураг" : "—")}
                 </span>
                 {d.correctImageUrl ? (
                   <div className="mt-1">
@@ -6515,7 +7673,7 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
                 <th className="text-left cn-sticky-name">Сурагчийн нэр</th>
                 <th className="text-center">Оролдлого</th>
                 {cols.map((c) => (
-                  <th key={c.index} className="text-center" title={c.text || `Даалгавар ${c.index + 1}`}>
+                  <th key={c.index} className="text-center" title={plainTextFromHtml(c.text) || `Даалгавар ${c.index + 1}`}>
                     <span className="cn-qnum">{c.index + 1}</span>
                   </th>
                 ))}
@@ -7252,7 +8410,7 @@ function QuizList({ quizzes, startStudentQuiz, studentSession, myAttempts = [], 
 
 function QuizTake({ setTab, activeQuiz, quizAnswers, setQuizAnswers, submitQuiz, studentUsername, studentSession }) {
   const questions = (activeQuiz?.questions || []).map(normalizeQuestion);
-  const allAnswered = questions.every((_, i) => quizAnswers[i] !== undefined);
+  const allAnswered = questions.every((q, i) => isQuestionAnswered(q, quizAnswers[i]));
   const durationMinutes = Number(activeQuiz?.durationMinutes) > 0 ? Number(activeQuiz.durationMinutes) : 30;
   const [secondsLeft, setSecondsLeft] = useState(durationMinutes * 60);
   const [leaveWarn, setLeaveWarn] = useState(false);
@@ -7260,6 +8418,22 @@ function QuizTake({ setTab, activeQuiz, quizAnswers, setQuizAnswers, submitQuiz,
   const submitQuizRef = useRef(submitQuiz);
   submitQuizRef.current = submitQuiz;
   const allowed = Boolean(activeQuiz) && (!studentSession || quizVisibleToStudent(activeQuiz, studentSession));
+
+  useEffect(() => {
+    if (!activeQuiz?.questions?.length) return;
+    setQuizAnswers((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      activeQuiz.questions.forEach((raw, i) => {
+        const q = normalizeQuestion(raw);
+        if (q.type === "order" && !Array.isArray(next[i])) {
+          next[i] = q.items.map((item, idx) => (typeof item.originalOptionIndex === "number" ? item.originalOptionIndex : idx));
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, [activeQuiz?.id, setQuizAnswers]);
 
   useEffect(() => {
     if (studentSession && activeQuiz && !quizVisibleToStudent(activeQuiz, studentSession)) {
@@ -7314,7 +8488,7 @@ function QuizTake({ setTab, activeQuiz, quizAnswers, setQuizAnswers, submitQuiz,
   const urgent = secondsLeft <= 60;
   const inLastFiveMinutes = secondsLeft <= 5 * 60;
   const canSubmit = allAnswered && inLastFiveMinutes;
-  const unansweredCount = questions.reduce((n, _, i) => n + (quizAnswers[i] === undefined ? 1 : 0), 0);
+  const unansweredCount = questions.reduce((n, q, i) => n + (isQuestionAnswered(q, quizAnswers[i]) ? 0 : 1), 0);
 
   return (
     <div>
@@ -7348,14 +8522,17 @@ function QuizTake({ setTab, activeQuiz, quizAnswers, setQuizAnswers, submitQuiz,
       <p className="text-xs mb-4" style={{ color: "#64748B" }}>
         Нийт хугацаа: {durationMinutes} минут. Нийт {quizTotalPoints(questions)} оноо. Цаг дуусмагц автоматаар илгээнэ.
         Илгээх товч бүх асуултад хариулж, сүүлийн 5 минут үлдсэн үед идэвхжинэ.
-        Асуулт болон хариултын дараалал сурагч бүрт өөр байна. Зураг дээр дарж томруулж харна.
+        Асуулт болон сонголтын дараалал сурагч бүрт өөр байна. Олон хариулттай асуултад бүх зөв сонголтыг тэмдэглэнэ. Харгалзуулахад мөр бүрт тохирох утгыг сонгоно. Эрэмбэлэхэд сумыг дарж дарааллыг засна. Зураг дээр дарж томруулж харна.
       </p>
       <div className="space-y-4">
         {questions.map((q, qi) => (
           <div key={qi} className="cn-card rounded-xl p-4">
             <div className="flex items-start justify-between gap-3 mb-2">
-              <div className="text-sm font-semibold">
-                {qi + 1}. {q.text || (q.imageUrl ? "Зургийг харна уу" : "")}
+              <div className="text-sm min-w-0 flex-1 flex items-start gap-1.5">
+                <span className="font-semibold shrink-0">{qi + 1}.</span>
+                <div className="min-w-0 flex-1">
+                  {q.text ? <RichTextView html={q.text} /> : (q.imageUrl ? "Зургийг харна уу" : "")}
+                </div>
               </div>
               <span
                 className="shrink-0 text-xs font-semibold px-2 py-0.5 rounded"
@@ -7373,32 +8550,146 @@ function QuizTake({ setTab, activeQuiz, quizAnswers, setQuizAnswers, submitQuiz,
                 />
               </div>
             ) : null}
+            {q.type === "open" ? (
+              <textarea
+                className="cn-textarea w-full px-3 py-2 text-sm"
+                rows={3}
+                placeholder="Хариултаа бичнэ үү"
+                value={typeof quizAnswers[qi] === "string" ? quizAnswers[qi] : ""}
+                onChange={(e) => setQuizAnswers((a) => ({ ...a, [qi]: e.target.value }))}
+              />
+            ) : q.type === "match" ? (
+              <div className="space-y-2">
+                {q.pairs.map((pair, pi) => {
+                  const rights = matchRightsOf(q);
+                  const selected = Array.isArray(quizAnswers[qi]) ? quizAnswers[qi][pi] : "";
+                  return (
+                    <div key={pi} className="grid sm:grid-cols-2 gap-2 items-start rounded-md p-2" style={{ border: "1px solid #E6EAF2" }}>
+                      <div className="text-sm min-w-0">
+                        <div className="text-xs mb-1" style={{ color: "#64748B" }}>{pi + 1}</div>
+                        {optionHasContent(pair.left) ? <MathText text={pair.left.text} /> : null}
+                        {pair.left.imageUrl ? (
+                          <div className="mt-1">
+                            <ZoomableImage src={pair.left.imageUrl} className="max-h-24 rounded object-contain border" style={{ borderColor: "#E6EAF2", background: "#FFFFFF" }} />
+                          </div>
+                        ) : null}
+                      </div>
+                      <div className="space-y-1">
+                        {rights.map((right, ri) => {
+                          const active = selected === ri;
+                          return (
+                            <button
+                              key={ri}
+                              type="button"
+                              onClick={() => setQuizAnswers((a) => {
+                                const prev = Array.isArray(a[qi]) ? [...a[qi]] : Array(q.pairs.length).fill(undefined);
+                                prev[pi] = ri;
+                                return { ...a, [qi]: prev };
+                              })}
+                              className={"cn-option w-full rounded-md px-3 py-2 text-left text-sm" + (active ? " selected" : "")}
+                            >
+                              {optionHasContent(right) ? <MathText text={right.text} /> : null}
+                              {right.imageUrl ? (
+                                <span className="mt-1 inline-block">
+                                  <ZoomableImage src={right.imageUrl} className="max-h-20 rounded object-contain border" style={{ borderColor: "#E6EAF2", background: "#FFFFFF" }} />
+                                </span>
+                              ) : null}
+                              {!optionHasContent(right) ? <span style={{ color: "#64748B" }}>—</span> : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : q.type === "order" ? (
+              <div className="space-y-2">
+                {orderItemsByAnswer(q, quizAnswers[qi]).map((item, pos, list) => (
+                  <div key={`${item.originalOptionIndex ?? pos}-${pos}`} className="flex items-start gap-2 rounded-md p-2" style={{ border: "1px solid #E6EAF2" }}>
+                    <span className="shrink-0 w-6 h-6 rounded-full flex items-center justify-center text-xs font-semibold mt-0.5" style={{ border: "1.5px solid #D5DCE8", color: "#64748B" }}>
+                      {pos + 1}
+                    </span>
+                    <div className="min-w-0 flex-1 text-sm">
+                      {optionHasContent(item) ? <MathText text={item.text} /> : null}
+                      {item.imageUrl ? (
+                        <div className="mt-1">
+                          <ZoomableImage src={item.imageUrl} className="max-h-24 rounded object-contain border" style={{ borderColor: "#E6EAF2", background: "#FFFFFF" }} />
+                        </div>
+                      ) : null}
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <button
+                        type="button"
+                        className="cn-rich-tool"
+                        disabled={pos === 0}
+                        title="Дээш"
+                        onClick={() => setQuizAnswers((a) => {
+                          const current = Array.isArray(a[qi]) ? [...a[qi]] : q.items.map((it, i) => (typeof it.originalOptionIndex === "number" ? it.originalOptionIndex : i));
+                          if (pos === 0) return a;
+                          [current[pos - 1], current[pos]] = [current[pos], current[pos - 1]];
+                          return { ...a, [qi]: current };
+                        })}
+                      >
+                        <ChevronUp size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className="cn-rich-tool"
+                        disabled={pos === list.length - 1}
+                        title="Доош"
+                        onClick={() => setQuizAnswers((a) => {
+                          const current = Array.isArray(a[qi]) ? [...a[qi]] : q.items.map((it, i) => (typeof it.originalOptionIndex === "number" ? it.originalOptionIndex : i));
+                          if (pos >= current.length - 1) return a;
+                          [current[pos + 1], current[pos]] = [current[pos], current[pos + 1]];
+                          return { ...a, [qi]: current };
+                        })}
+                      >
+                        <ChevronDown size={14} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
             <div className="grid sm:grid-cols-2 gap-2">
-              {q.options.map((opt, oi) => (
+              {q.options.map((opt, oi) => {
+                const selected = q.type === "multi"
+                  ? Array.isArray(quizAnswers[qi]) && quizAnswers[qi].includes(oi)
+                  : quizAnswers[qi] === oi;
+                const mark = q.type === "boolean" ? (oi === 0 ? "Ү" : "Х") : LETTERS[oi];
+                return (
                 <div
                   key={oi}
                   role="button"
                   tabIndex={0}
-                  onClick={() => setQuizAnswers((a) => ({ ...a, [qi]: oi }))}
+                  onClick={() => setQuizAnswers((a) => {
+                    if (q.type === "multi") {
+                      const prev = Array.isArray(a[qi]) ? a[qi] : [];
+                      const next = prev.includes(oi) ? prev.filter((n) => n !== oi) : [...prev, oi];
+                      return { ...a, [qi]: next };
+                    }
+                    return { ...a, [qi]: oi };
+                  })}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
-                      setQuizAnswers((a) => ({ ...a, [qi]: oi }));
+                      e.currentTarget.click();
                     }
                   }}
-                  className={"cn-option rounded-md px-3 py-2 text-left text-sm flex items-start gap-2 cursor-pointer" + (quizAnswers[qi] === oi ? " selected" : "")}
+                  className={"cn-option rounded-md px-3 py-2 text-left text-sm flex items-start gap-2 cursor-pointer" + (selected ? " selected" : "")}
                 >
                   <span
-                    className="shrink-0 w-6 h-6 rounded-full flex items-center justify-center text-xs font-semibold mt-0.5"
+                    className={"shrink-0 w-6 h-6 flex items-center justify-center text-xs font-semibold mt-0.5 " + (q.type === "multi" ? "rounded" : "rounded-full")}
                     style={{
-                      border: "1.5px solid " + (quizAnswers[qi] === oi ? "#24478F" : "#D5DCE8"),
-                      color: quizAnswers[qi] === oi ? "#24478F" : "#64748B",
+                      border: "1.5px solid " + (selected ? "#24478F" : "#D5DCE8"),
+                      color: selected ? "#24478F" : "#64748B",
                     }}
                   >
-                    {LETTERS[oi]}
+                    {mark}
                   </span>
                   <span className="min-w-0 flex-1">
-                    {opt.text ? <span className="block">{opt.text}</span> : null}
+                    {optionHasContent({ text: opt.text }) ? <MathText text={opt.text} className="block" /> : null}
                     {opt.imageUrl ? (
                       <span className="mt-1 inline-block max-w-full">
                         <ZoomableImage
@@ -7408,11 +8699,13 @@ function QuizTake({ setTab, activeQuiz, quizAnswers, setQuizAnswers, submitQuiz,
                         />
                       </span>
                     ) : null}
-                    {!opt.text && !opt.imageUrl ? <span style={{ color: "#64748B" }}>—</span> : null}
+                    {!optionHasContent(opt) ? <span style={{ color: "#64748B" }}>—</span> : null}
                   </span>
                 </div>
-              ))}
+                );
+              })}
             </div>
+            )}
           </div>
         ))}
       </div>
