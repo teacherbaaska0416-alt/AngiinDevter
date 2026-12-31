@@ -1054,20 +1054,22 @@ function quizVariantGroupKey(quiz) {
   return `${String(quiz?.subject || "").trim().toLowerCase()}::${grade}::${parsed.baseTitle.toLowerCase()}`;
 }
 
-function questionMatchKey(question) {
-  const nq = normalizeQuestion(question);
-  return `${plainTextFromHtml(nq.text).replace(/\s+/g, " ").trim().toLowerCase()}||${nq.imageUrl || ""}`;
-}
-
-function quizzesShareAlignedQuestions(quizzes) {
-  const lists = (quizzes || []).map((quiz) => (quiz?.questions || []).map(questionMatchKey));
-  if (!lists.length || lists.some((list) => !list.length)) return false;
-  const first = [...lists[0]].sort();
-  return lists.every((list) => {
-    if (list.length !== first.length) return false;
-    const sorted = [...list].sort();
-    return sorted.every((key, i) => key === first[i]);
-  });
+function combinedQuestionColumns(quizzes, attempts) {
+  const quizList = (quizzes || []).filter((quiz) => quiz?.questions?.length);
+  if (quizList.length) {
+    const maxLen = Math.max(...quizList.map((quiz) => quiz.questions.length));
+    return Array.from({ length: maxLen }, (_, i) => {
+      const pointsList = quizList
+        .map((quiz) => (quiz.questions[i] ? questionPoints(normalizeQuestion(quiz.questions[i])) : null))
+        .filter((points) => points != null);
+      return {
+        index: i,
+        points: pointsList[0] || 1,
+        text: `Даалгавар ${i + 1}`,
+      };
+    });
+  }
+  return quizQuestionColumns(null, attempts);
 }
 
 function quizForAttempt(quizzes, attempt) {
@@ -1113,7 +1115,6 @@ function makeCombinedQuizAnalysisGroup(quizzes, attempts, students) {
     }),
     students
   );
-  const aligned = quizzesShareAlignedQuestions(quizList);
   const canonical = quizList.find((q) => q.questions?.length) || quizList[0] || null;
   const parsed = parseQuizVariantTitle(quizList[0]?.title);
   const sameBase = quizList.every((q) => parseQuizVariantTitle(q.title).baseTitle.toLowerCase() === parsed.baseTitle.toLowerCase());
@@ -1124,43 +1125,21 @@ function makeCombinedQuizAnalysisGroup(quizzes, attempts, students) {
   return {
     key: `combined:${quizList.map((q) => q.id).sort().join(",")}`,
     combined: true,
-    questionsAligned: aligned,
     quizId: null,
     quizTitle,
     variantLabels,
     subject: quizList.find((q) => q.subject)?.subject || "",
-    quiz: aligned ? canonical : null,
+    quiz: canonical,
     quizzes: quizList,
     attempts: related,
     rows,
-    columns: aligned ? quizQuestionColumns(canonical, []) : [],
+    columns: combinedQuestionColumns(quizList, related),
   };
 }
 
 function earnedByQuestionForGroup(attempt, columns, group) {
-  if (!group?.combined || !group.questionsAligned) {
-    const quiz = attempt?.sourceQuiz || group?.quiz;
-    return earnedByQuestion(attempt, columns, quiz);
-  }
-  const sourceQuiz = attempt?.sourceQuiz || quizForAttempt(group.quizzes, attempt) || group.quiz;
-  const details = orderDetailsForTeacher(attempt?.details, sourceQuiz);
-  if (!details.length) return columns.map(() => null);
-  const canonicalKeys = (group.quiz?.questions || []).map(questionMatchKey);
-  const used = new Set();
-  const map = {};
-  details.forEach((d, i) => {
-    const srcIdx = detailQuestionIndex(d, i);
-    const srcQuestion = sourceQuiz?.questions?.[srcIdx];
-    const key = srcQuestion
-      ? questionMatchKey(srcQuestion)
-      : `${plainTextFromHtml(d.text).replace(/\s+/g, " ").trim().toLowerCase()}||${d.imageUrl || ""}`;
-    const canonIdx = canonicalKeys.findIndex((item, idx) => item === key && !used.has(idx));
-    if (canonIdx >= 0) {
-      used.add(canonIdx);
-      map[canonIdx] = d.earned;
-    }
-  });
-  return columns.map((c) => (c.index in map ? map[c.index] : 0));
+  const quiz = attempt?.sourceQuiz || quizForAttempt(group?.quizzes, attempt) || group?.quiz;
+  return earnedByQuestion(attempt, columns, quiz);
 }
 
 function groupClassQuizzesForResults(classQuizzes) {
@@ -7880,67 +7859,6 @@ function AttemptBreakdown({ details }) {
   );
 }
 
-function VariantQuestionStats({ group, attempts, students }) {
-  if (!group?.combined || group.questionsAligned) return null;
-  return (
-    <div className="mt-4 space-y-3">
-      <p className="text-xs" style={{ color: "#64748B" }}>
-        Хувилбар бүрийн асуулт өөр тул даалгавар бүрийн гүйцэтгэлийг тусад нь харуулав.
-      </p>
-      {(group.quizzes || []).map((quiz) => {
-        const variantGroup = makeQuizAnalysisGroup(quiz, attempts, students);
-        const cols = variantGroup.columns;
-        const n = variantGroup.rows.length;
-        const colPossible = cols.map((c) => c.points * n);
-        const colEarned = cols.map((c, ci) =>
-          variantGroup.rows.reduce((s, a) => s + (Number(earnedByQuestion(a, cols, quiz)[ci]) || 0), 0)
-        );
-        const label = parseQuizVariantTitle(quiz.title).variant;
-        return (
-          <div key={quiz.id || quiz.title} className="cn-card rounded-xl p-4">
-            <div className="text-sm font-semibold mb-2" style={{ color: "#24478F" }}>
-              {label ? `${label} хувилбар` : quiz.title} · {n} сурагч
-            </div>
-            {n === 0 || cols.length === 0 ? (
-              <p className="text-xs" style={{ color: "#64748B" }}>Даалгаврын задаргаа алга.</p>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="cn-grade">
-                  <thead>
-                    <tr>
-                      <th className="text-left">Даалгавар</th>
-                      {cols.map((c) => (
-                        <th key={c.index} className="text-center" title={plainTextFromHtml(c.text) || `Даалгавар ${c.index + 1}`}>
-                          <span className="cn-qnum">{c.index + 1}</span>
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr>
-                      <td>Гүйцэтгэл</td>
-                      {colPossible.map((p, i) => {
-                        const pct = p > 0 ? (colEarned[i] / p) * 100 : 0;
-                        return (
-                          <td key={i} className="text-center">
-                            <span className={pct >= 60 ? "cn-score cn-score-ok" : "cn-score cn-score-bad"}>
-                              {pct.toFixed(1)}%
-                            </span>
-                          </td>
-                        );
-                      })}
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
 function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGrants = [], grantQuizRetake }) {
   const cols = group.columns;
   const n = group.rows.length;
@@ -7981,9 +7899,9 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
               {cols.length ? ` · ${cols.length} даалгавар` : ""}
               {" · мөр дээр дарж хариуг харна"}
             </p>
-            {combined && group.questionsAligned ? (
+            {combined ? (
               <p className="text-xs mt-1" style={{ color: "#64748B" }}>
-                Ижил асуултуудыг нэг баганад нэгтгэсэн. Даалгаврын дугаар эхний хувилбарын дарааллаар байна.
+                Даалгавар бүрийн гүйцэтгэлийг блюпринтийн дугаар, оноогоор нэгтгэсэн.
               </p>
             ) : null}
           </div>
@@ -8015,7 +7933,7 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
                 {combined ? <th className="text-center">Хувилбар</th> : null}
                 <th className="text-center">Оролдлого</th>
                 {cols.map((c) => (
-                  <th key={c.index} className="text-center" title={plainTextFromHtml(c.text) || `Даалгавар ${c.index + 1}`}>
+                  <th key={c.index} className="text-center" title={combined ? `Даалгавар ${c.index + 1}` : (plainTextFromHtml(c.text) || `Даалгавар ${c.index + 1}`)}>
                     <span className="cn-qnum">{c.index + 1}</span>
                   </th>
                 ))}
@@ -8193,7 +8111,6 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
           })()}
         </div>
       ) : null}
-      <VariantQuestionStats group={group} attempts={group.attempts} students={students} />
     </div>
   );
 }
