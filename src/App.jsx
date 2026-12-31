@@ -39,6 +39,7 @@ import {
   LayoutDashboard,
   Folder,
   FolderPlus,
+  Layers,
   Bold,
   Italic,
   Underline,
@@ -1016,35 +1017,221 @@ function groupAttemptsByQuiz(attempts, quizzes, students) {
   });
 }
 
+const VARIANT_TOKEN = "(?:[АБВГДЕABCDабвгдеabcd]|[1-9]|I{1,3}|IV|VI{0,3}|IX|X)";
+
+function normalizeVariantToken(token) {
+  const raw = String(token || "").trim();
+  if (!raw) return "";
+  const up = raw.toUpperCase();
+  const cyr = { A: "А", B: "Б", C: "В", D: "Г", E: "Д" };
+  return cyr[up] || up;
+}
+
+function parseQuizVariantTitle(title) {
+  const raw = String(title || "").trim();
+  if (!raw) return { baseTitle: "", variant: "" };
+  const patterns = [
+    new RegExp(`^(.*?)[\\s\\-–—:]*[\\(\\[]?\\s*(${VARIANT_TOKEN})\\s*хувилбар\\s*[\\)\\]]?$`, "i"),
+    new RegExp(`^(.*?)[\\s\\-–—:]*хувилбар\\s*[\\(\\[]?\\s*(${VARIANT_TOKEN})\\s*[\\)\\]]?$`, "i"),
+    new RegExp(`^(.*?)\\s+([1-9])\\s*-?\\s*р\\s*хувилбар$`, "i"),
+    new RegExp(`^(.*?)\\s*[\\(\\[]\\s*(${VARIANT_TOKEN})\\s*[\\)\\]]$`, "i"),
+    /^(.*\S)\s+[\-–—]?\s*([АБВГДЕABCDабвгдеabcd])$/i,
+  ];
+  for (const re of patterns) {
+    const m = raw.match(re);
+    if (!m) continue;
+    const baseTitle = String(m[1] || "").replace(/[\s\-–—:]+$/g, "").trim();
+    const variant = normalizeVariantToken(m[2]);
+    if (baseTitle && variant) return { baseTitle, variant };
+  }
+  return { baseTitle: raw, variant: "" };
+}
+
+function quizVariantGroupKey(quiz) {
+  const parsed = parseQuizVariantTitle(quiz?.title);
+  if (!parsed.variant) return "";
+  const grade = quiz?.grade != null && quiz.grade !== "" ? String(quiz.grade) : "";
+  return `${String(quiz?.subject || "").trim().toLowerCase()}::${grade}::${parsed.baseTitle.toLowerCase()}`;
+}
+
+function questionMatchKey(question) {
+  const nq = normalizeQuestion(question);
+  return `${plainTextFromHtml(nq.text).replace(/\s+/g, " ").trim().toLowerCase()}||${nq.imageUrl || ""}`;
+}
+
+function quizzesShareAlignedQuestions(quizzes) {
+  const lists = (quizzes || []).map((quiz) => (quiz?.questions || []).map(questionMatchKey));
+  if (!lists.length || lists.some((list) => !list.length)) return false;
+  const first = [...lists[0]].sort();
+  return lists.every((list) => {
+    if (list.length !== first.length) return false;
+    const sorted = [...list].sort();
+    return sorted.every((key, i) => key === first[i]);
+  });
+}
+
+function quizForAttempt(quizzes, attempt) {
+  return (quizzes || []).find((q) => q?.id && q.id === attempt?.quizId)
+    || (quizzes || []).find((q) => q?.title && q.title === attempt?.quizTitle)
+    || null;
+}
+
+function variantLabelForAttempt(attempt, quizzes) {
+  const quiz = quizForAttempt(quizzes, attempt);
+  const parsed = parseQuizVariantTitle(quiz?.title || attempt?.quizTitle);
+  return parsed.variant || quiz?.title || attempt?.quizTitle || "";
+}
+
+function sortAnalysisRows(rows, students) {
+  return [...(rows || [])].sort((a, b) => {
+    const sa = (students || []).find((s) => s.name === a.studentName);
+    const sb = (students || []).find((s) => s.name === b.studentName);
+    if (sa?.studentNo != null && sb?.studentNo != null) return sa.studentNo - sb.studentNo;
+    return String(a.studentName).localeCompare(String(b.studentName), "mn");
+  });
+}
+
+function makeCombinedQuizAnalysisGroup(quizzes, attempts, students) {
+  const quizList = (quizzes || []).filter(Boolean);
+  const ids = new Set(quizList.map((q) => q.id).filter((id) => id && !String(id).startsWith("title:")));
+  const titles = new Set(quizList.map((q) => q.title).filter(Boolean));
+  const related = (attempts || []).filter(
+    (a) => (a.quizId && ids.has(a.quizId)) || titles.has(a.quizTitle)
+  );
+  const latest = new Map();
+  [...related].sort((a, b) => b.date - a.date).forEach((a) => {
+    if (!latest.has(a.studentName)) latest.set(a.studentName, a);
+  });
+  const rows = sortAnalysisRows(
+    [...latest.values()].map((a) => {
+      const sourceQuiz = quizForAttempt(quizList, a);
+      return {
+        ...a,
+        sourceQuiz,
+        variantLabel: variantLabelForAttempt(a, quizList),
+      };
+    }),
+    students
+  );
+  const aligned = quizzesShareAlignedQuestions(quizList);
+  const canonical = quizList.find((q) => q.questions?.length) || quizList[0] || null;
+  const parsed = parseQuizVariantTitle(quizList[0]?.title);
+  const sameBase = quizList.every((q) => parseQuizVariantTitle(q.title).baseTitle.toLowerCase() === parsed.baseTitle.toLowerCase());
+  const quizTitle = sameBase && parsed.baseTitle
+    ? parsed.baseTitle
+    : quizList.map((q) => q.title).filter(Boolean).join(" + ") || "Нэгтгэсэн шалгалт";
+  const variantLabels = [...new Set(quizList.map((q) => parseQuizVariantTitle(q.title).variant || q.title).filter(Boolean))];
+  return {
+    key: `combined:${quizList.map((q) => q.id).sort().join(",")}`,
+    combined: true,
+    questionsAligned: aligned,
+    quizId: null,
+    quizTitle,
+    variantLabels,
+    subject: quizList.find((q) => q.subject)?.subject || "",
+    quiz: aligned ? canonical : null,
+    quizzes: quizList,
+    attempts: related,
+    rows,
+    columns: aligned ? quizQuestionColumns(canonical, []) : [],
+  };
+}
+
+function earnedByQuestionForGroup(attempt, columns, group) {
+  if (!group?.combined || !group.questionsAligned) {
+    const quiz = attempt?.sourceQuiz || group?.quiz;
+    return earnedByQuestion(attempt, columns, quiz);
+  }
+  const sourceQuiz = attempt?.sourceQuiz || quizForAttempt(group.quizzes, attempt) || group.quiz;
+  const details = orderDetailsForTeacher(attempt?.details, sourceQuiz);
+  if (!details.length) return columns.map(() => null);
+  const canonicalKeys = (group.quiz?.questions || []).map(questionMatchKey);
+  const used = new Set();
+  const map = {};
+  details.forEach((d, i) => {
+    const srcIdx = detailQuestionIndex(d, i);
+    const srcQuestion = sourceQuiz?.questions?.[srcIdx];
+    const key = srcQuestion
+      ? questionMatchKey(srcQuestion)
+      : `${plainTextFromHtml(d.text).replace(/\s+/g, " ").trim().toLowerCase()}||${d.imageUrl || ""}`;
+    const canonIdx = canonicalKeys.findIndex((item, idx) => item === key && !used.has(idx));
+    if (canonIdx >= 0) {
+      used.add(canonIdx);
+      map[canonIdx] = d.earned;
+    }
+  });
+  return columns.map((c) => (c.index in map ? map[c.index] : 0));
+}
+
+function groupClassQuizzesForResults(classQuizzes) {
+  const buckets = new Map();
+  (classQuizzes || []).forEach((item) => {
+    const key = quizVariantGroupKey(item.quiz);
+    if (!key) return;
+    if (!buckets.has(key)) {
+      const parsed = parseQuizVariantTitle(item.quiz.title);
+      buckets.set(key, {
+        key: `combined:${key}`,
+        baseTitle: parsed.baseTitle,
+        subject: item.quiz.subject || "",
+        items: [],
+      });
+    }
+    buckets.get(key).items.push(item);
+  });
+  return [...buckets.values()]
+    .filter((bucket) => bucket.items.length >= 2)
+    .map((bucket) => {
+      const quizzes = bucket.items.map((item) => item.quiz);
+      const uniqueStudents = new Set(bucket.items.flatMap((item) => item.studentNames || [])).size;
+      const latest = bucket.items.reduce((m, item) => (item.latest > (m || 0) ? item.latest : m), 0);
+      const attemptCount = bucket.items.reduce((sum, item) => sum + (item.attemptCount || 0), 0);
+      return {
+        ...bucket,
+        quizzes,
+        uniqueStudents,
+        latest,
+        attemptCount,
+        variantLabels: bucket.items.map((item) => parseQuizVariantTitle(item.quiz.title).variant).filter(Boolean),
+      };
+    })
+    .sort((a, b) => (b.latest || 0) - (a.latest || 0) || String(a.baseTitle).localeCompare(String(b.baseTitle), "mn"));
+}
+
 function exportQuizGradebook(group) {
   const cols = group.columns;
-  const header1 = ["№", "Сурагчийн нэр", "Оролдлого", ...cols.map((c) => c.index + 1), "авах", "авсан", "Гүйцэтгэл", "Түвшин"];
-  const header2 = ["", "Даалгаврын оноо", "", ...cols.map((c) => c.points), "", "", "", ""];
+  const combined = Boolean(group.combined);
+  const extra = combined ? 1 : 0;
+  const header1 = ["№", "Сурагчийн нэр", ...(combined ? ["Хувилбар"] : []), "Оролдлого", ...cols.map((c) => c.index + 1), "авах", "авсан", "Гүйцэтгэл", "Түвшин"];
+  const header2 = ["", "Даалгаврын оноо", ...(combined ? [""] : []), "", ...cols.map((c) => c.points), "", "", "", ""];
   const body = group.rows.map((a, i) => {
-    const earned = earnedByQuestion(a, cols, group.quiz);
+    const earned = earnedByQuestionForGroup(a, cols, group);
     const hasCells = earned.some((v) => v != null);
     const max = cols.reduce((s, c) => s + c.points, 0) || a.total || 0;
     const got = hasCells ? earned.reduce((s, v) => s + (Number(v) || 0), 0) : a.score;
     const pct = max > 0 ? (got / max) * 100 : 0;
     const tries = attemptCountForRow(group.attempts, a, null);
-    return [i + 1, a.studentName, tries, ...earned.map((v) => (v == null ? "" : v)), max, got, Number(pct.toFixed(1)), performanceLevel(pct)];
+    return [i + 1, a.studentName, ...(combined ? [a.variantLabel || ""] : []), tries, ...earned.map((v) => (v == null ? "" : v)), max, got, Number(pct.toFixed(1)), performanceLevel(pct)];
   });
   const n = group.rows.length;
   const colPossible = cols.map((c) => c.points * n);
   const colEarned = cols.map((c, ci) =>
     group.rows.reduce((s, a) => {
-      const earned = earnedByQuestion(a, cols, group.quiz);
+      const earned = earnedByQuestionForGroup(a, cols, group);
       return s + (Number(earned[ci]) || 0);
     }, 0)
   );
-  const totalPossibleAll = body.reduce((s, r) => s + (Number(r[3 + cols.length]) || 0), 0);
-  const totalEarnedAll = body.reduce((s, r) => s + (Number(r[4 + cols.length]) || 0), 0);
+  const maxIdx = 3 + extra + cols.length;
+  const gotIdx = 4 + extra + cols.length;
+  const totalPossibleAll = body.reduce((s, r) => s + (Number(r[maxIdx]) || 0), 0);
+  const totalEarnedAll = body.reduce((s, r) => s + (Number(r[gotIdx]) || 0), 0);
   const overallPct = totalPossibleAll > 0 ? Number(((totalEarnedAll / totalPossibleAll) * 100).toFixed(1)) : 0;
-  const footer1 = ["", "Авах оноо", "", ...colPossible, totalPossibleAll, "", "", ""];
-  const footer2 = ["", "Авсан оноо", "", ...colEarned, "", totalEarnedAll, "", ""];
+  const footer1 = ["", "Авах оноо", ...(combined ? [""] : []), "", ...colPossible, totalPossibleAll, "", "", ""];
+  const footer2 = ["", "Авсан оноо", ...(combined ? [""] : []), "", ...colEarned, "", totalEarnedAll, "", ""];
   const footer3 = [
     "",
     "Гүйцэтгэл",
+    ...(combined ? [""] : []),
     "",
     ...colPossible.map((p, i) => (p > 0 ? Number(((colEarned[i] / p) * 100).toFixed(1)) : 0)),
     "",
@@ -7693,18 +7880,80 @@ function AttemptBreakdown({ details }) {
   );
 }
 
+function VariantQuestionStats({ group, attempts, students }) {
+  if (!group?.combined || group.questionsAligned) return null;
+  return (
+    <div className="mt-4 space-y-3">
+      <p className="text-xs" style={{ color: "#64748B" }}>
+        Хувилбар бүрийн асуулт өөр тул даалгавар бүрийн гүйцэтгэлийг тусад нь харуулав.
+      </p>
+      {(group.quizzes || []).map((quiz) => {
+        const variantGroup = makeQuizAnalysisGroup(quiz, attempts, students);
+        const cols = variantGroup.columns;
+        const n = variantGroup.rows.length;
+        const colPossible = cols.map((c) => c.points * n);
+        const colEarned = cols.map((c, ci) =>
+          variantGroup.rows.reduce((s, a) => s + (Number(earnedByQuestion(a, cols, quiz)[ci]) || 0), 0)
+        );
+        const label = parseQuizVariantTitle(quiz.title).variant;
+        return (
+          <div key={quiz.id || quiz.title} className="cn-card rounded-xl p-4">
+            <div className="text-sm font-semibold mb-2" style={{ color: "#24478F" }}>
+              {label ? `${label} хувилбар` : quiz.title} · {n} сурагч
+            </div>
+            {n === 0 || cols.length === 0 ? (
+              <p className="text-xs" style={{ color: "#64748B" }}>Даалгаврын задаргаа алга.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="cn-grade">
+                  <thead>
+                    <tr>
+                      <th className="text-left">Даалгавар</th>
+                      {cols.map((c) => (
+                        <th key={c.index} className="text-center" title={plainTextFromHtml(c.text) || `Даалгавар ${c.index + 1}`}>
+                          <span className="cn-qnum">{c.index + 1}</span>
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td>Гүйцэтгэл</td>
+                      {colPossible.map((p, i) => {
+                        const pct = p > 0 ? (colEarned[i] / p) * 100 : 0;
+                        return (
+                          <td key={i} className="text-center">
+                            <span className={pct >= 60 ? "cn-score cn-score-ok" : "cn-score cn-score-bad"}>
+                              {pct.toFixed(1)}%
+                            </span>
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGrants = [], grantQuizRetake }) {
   const cols = group.columns;
   const n = group.rows.length;
+  const combined = Boolean(group.combined);
   const [grantBusy, setGrantBusy] = useState(null);
   const quizId = group.quizId && !String(group.quizId).startsWith("title:") ? group.quizId : null;
   const colPossible = cols.map((c) => c.points * n);
   const colEarned = cols.map((c, ci) =>
-    group.rows.reduce((s, a) => s + (Number(earnedByQuestion(a, cols, group.quiz)[ci]) || 0), 0)
+    group.rows.reduce((s, a) => s + (Number(earnedByQuestionForGroup(a, cols, group)[ci]) || 0), 0)
   );
   const levelCounts = Object.fromEntries(PERFORMANCE_LEVELS.map((L) => [L, 0]));
   const rowData = group.rows.map((a, i) => {
-    const earned = earnedByQuestion(a, cols, group.quiz);
+    const earned = earnedByQuestionForGroup(a, cols, group);
     const hasCells = earned.some((v) => v != null);
     const max = cols.reduce((s, c) => s + c.points, 0) || a.total || 0;
     const got = hasCells ? earned.reduce((s, v) => s + (Number(v) || 0), 0) : a.score;
@@ -7716,6 +7965,7 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
   const totalPossibleAll = rowData.reduce((s, r) => s + r.max, 0);
   const totalEarnedAll = rowData.reduce((s, r) => s + r.got, 0);
   const overallPct = totalPossibleAll > 0 ? (totalEarnedAll / totalPossibleAll) * 100 : 0;
+  const variantText = (group.variantLabels || []).filter(Boolean).join(", ");
 
   return (
     <div>
@@ -7723,10 +7973,19 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <span className="cn-tag mr-2">{group.subject}</span>
+            {combined ? <span className="cn-tag mr-2">Нэгтгэсэн анализ</span> : null}
             <span className="text-base font-semibold" style={{ color: "#0F172A" }}>{group.quizTitle}</span>
             <p className="text-xs mt-1.5" style={{ color: "#64748B" }}>
-              {n} сурагч · {cols.length} даалгавар · мөр дээр дарж хариуг харна
+              {n} сурагч
+              {combined && variantText ? ` · ${variantText} хувилбар` : ""}
+              {cols.length ? ` · ${cols.length} даалгавар` : ""}
+              {" · мөр дээр дарж хариуг харна"}
             </p>
+            {combined && group.questionsAligned ? (
+              <p className="text-xs mt-1" style={{ color: "#64748B" }}>
+                Ижил асуултуудыг нэг баганад нэгтгэсэн. Даалгаврын дугаар эхний хувилбарын дарааллаар байна.
+              </p>
+            ) : null}
           </div>
           <button
             type="button"
@@ -7753,6 +8012,7 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
               <tr>
                 <th className="text-center cn-sticky-num">№</th>
                 <th className="text-left cn-sticky-name">Сурагчийн нэр</th>
+                {combined ? <th className="text-center">Хувилбар</th> : null}
                 <th className="text-center">Оролдлого</th>
                 {cols.map((c) => (
                   <th key={c.index} className="text-center" title={plainTextFromHtml(c.text) || `Даалгавар ${c.index + 1}`}>
@@ -7768,6 +8028,7 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
               <tr>
                 <th className="cn-sticky-num" />
                 <th className="text-left cn-sticky-name" style={{ fontWeight: 500 }}>Даалгаврын оноо</th>
+                {combined ? <th /> : null}
                 <th />
                 {cols.map((c) => (
                   <th key={c.index} className="text-center">{c.points}</th>
@@ -7785,7 +8046,8 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
                 const open = openKey === key;
                 const student = findStudentForAttempt(students, a);
                 const tries = attemptCountForRow(group.attempts, a, student);
-                const pending = student?.id ? pendingRetakeGrant(retakeGrants, quizId, student.id) : null;
+                const rowQuizId = a.quizId && !String(a.quizId).startsWith("title:") ? a.quizId : quizId;
+                const pending = student?.id ? pendingRetakeGrant(retakeGrants, rowQuizId, student.id) : null;
                 return (
                   <tr
                     key={a.id}
@@ -7795,6 +8057,11 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
                   >
                     <td className="text-center cn-sticky-num" style={{ color: "#64748B" }}>{i + 1}</td>
                     <td className="font-medium cn-sticky-name">{a.studentName}</td>
+                    {combined ? (
+                      <td className="text-center">
+                        <span className="cn-tag">{a.variantLabel || "—"}</span>
+                      </td>
+                    ) : null}
                     <td className="text-center">
                       <span
                         className="cn-tag"
@@ -7828,13 +8095,13 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
                         <span className="cn-tag" style={{ background: "#EAEFF8", color: "#24478F" }}>
                           Зөвшөөрсөн
                         </span>
-                      ) : student?.id && quizId && grantQuizRetake ? (
+                      ) : student?.id && rowQuizId && grantQuizRetake ? (
                         <button
                           type="button"
                           disabled={grantBusy === student.id}
                           onClick={async () => {
                             setGrantBusy(student.id);
-                            await grantQuizRetake(quizId, student.id);
+                            await grantQuizRetake(rowQuizId, student.id);
                             setGrantBusy(null);
                           }}
                           className="cn-btn-secondary rounded-md px-2 py-1 text-xs font-medium inline-flex items-center gap-1 disabled:opacity-40"
@@ -7854,6 +8121,7 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
               <tr>
                 <td className="cn-sticky-num" />
                 <td className="cn-sticky-name">Авах оноо</td>
+                {combined ? <td /> : null}
                 <td />
                 {colPossible.map((v, i) => (
                   <td key={i} className="text-center">{v}</td>
@@ -7867,6 +8135,7 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
               <tr>
                 <td className="cn-sticky-num" />
                 <td className="cn-sticky-name">Авсан оноо</td>
+                {combined ? <td /> : null}
                 <td />
                 {colEarned.map((v, i) => (
                   <td key={i} className="text-center">{v}</td>
@@ -7880,6 +8149,7 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
               <tr>
                 <td className="cn-sticky-num" />
                 <td className="cn-sticky-name">Гүйцэтгэл</td>
+                {combined ? <td /> : null}
                 <td />
                 {colPossible.map((p, i) => {
                   const pct = p > 0 ? (colEarned[i] / p) * 100 : 0;
@@ -7911,17 +8181,19 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
             const name = openKey.slice(group.key.length + 1);
             const row = group.rows.find((r) => r.studentName === name);
             if (!row) return null;
+            const rowQuiz = row.sourceQuiz || group.quiz;
             return (
               <div>
                 <div className="px-3 py-2 text-sm font-semibold" style={{ background: "#EAEFF8", color: "#24478F" }}>
-                  {row.studentName} — асуулт бүрийн хариу
+                  {row.studentName}{row.variantLabel ? ` · ${row.variantLabel} хувилбар` : ""} — асуулт бүрийн хариу
                 </div>
-                <AttemptBreakdown details={orderDetailsForTeacher(row.details, group.quiz)} />
+                <AttemptBreakdown details={orderDetailsForTeacher(row.details, rowQuiz)} />
               </div>
             );
           })()}
         </div>
       ) : null}
+      <VariantQuestionStats group={group} attempts={group.attempts} students={students} />
     </div>
   );
 }
@@ -7930,6 +8202,8 @@ function ResultsTable({ setTab, attempts, quizzes = [], students = [], classes =
   const [selectedClassId, setSelectedClassId] = useState(null);
   const [selectedQuizId, setSelectedQuizId] = useState(null);
   const [openKey, setOpenKey] = useState(null);
+  const [combineMode, setCombineMode] = useState(false);
+  const [combineIds, setCombineIds] = useState([]);
 
   const selectedClass = (classes || []).find((c) => c.id === selectedClassId) || null;
   const classAttempts = selectedClass ? attemptsForClass(attempts, students, selectedClass.id) : [];
@@ -7970,16 +8244,49 @@ function ResultsTable({ setTab, attempts, quizzes = [], students = [], classes =
           (a) => (q.id && a.quizId === q.id) || a.quizTitle === q.title
         );
         const latest = related.reduce((m, a) => (a.date > (m || 0) ? a.date : m), 0);
-        const uniqueStudents = new Set(related.map((a) => a.studentName)).size;
-        return { quiz: q, attemptCount: related.length, uniqueStudents, latest };
+        const studentNames = [...new Set(related.map((a) => a.studentName))];
+        return { quiz: q, attemptCount: related.length, uniqueStudents: studentNames.length, studentNames, latest };
       })
       .sort((a, b) => (b.latest || 0) - (a.latest || 0) || String(a.quiz.title).localeCompare(String(b.quiz.title), "mn"));
   })();
 
+  const variantGroups = groupClassQuizzesForResults(classQuizzes);
   const selectedQuizItem = classQuizzes.find((x) => x.quiz.id === selectedQuizId) || null;
+  const selectedVariantGroup = variantGroups.find((g) => g.key === selectedQuizId) || null;
+  const selectedManualQuizzes = String(selectedQuizId || "").startsWith("combined:manual:")
+    ? classQuizzes.filter((item) => combineIds.includes(item.quiz.id)).map((item) => item.quiz)
+    : [];
+
+  function resetCombine() {
+    setCombineMode(false);
+    setCombineIds([]);
+  }
+
+  function toggleCombineId(id) {
+    setCombineIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }
+
+  function openCombined(key) {
+    setSelectedQuizId(key);
+    setOpenKey(null);
+    setCombineMode(false);
+  }
 
   if (classes.length === 0) {
     const groups = groupAttemptsByQuiz(attempts, quizzes, students);
+    const looseItems = groups.map((g) => ({
+      quiz: g.quiz || { id: g.quizId || g.key, title: g.quizTitle, subject: g.subject, questions: [] },
+      uniqueStudents: g.rows.length,
+      studentNames: g.rows.map((r) => r.studentName),
+      attemptCount: g.attempts.length,
+      latest: g.attempts.reduce((m, a) => (a.date > (m || 0) ? a.date : m), 0),
+    }));
+    const looseVariantGroups = groupClassQuizzesForResults(looseItems);
+    const selectedLooseCombined = looseVariantGroups.find((g) => g.key === selectedQuizId) || null;
+    const selectedLooseManual = String(selectedQuizId || "").startsWith("combined:manual:")
+      ? looseItems.filter((item) => combineIds.includes(item.quiz.id)).map((item) => item.quiz)
+      : [];
+
     if (!selectedQuizId) {
       return (
         <div>
@@ -7987,25 +8294,91 @@ function ResultsTable({ setTab, attempts, quizzes = [], students = [], classes =
           {groups.length === 0 ? (
             <EmptyState text="Одоогоор шалгалт өгсөн сурагч алга." />
           ) : (
-            <div className="grid sm:grid-cols-2 gap-3">
-              {groups.map((g) => (
-                <button
-                  key={g.key}
-                  type="button"
-                  onClick={() => setSelectedQuizId(g.quizId || g.key)}
-                  className="cn-card rounded-lg p-4 text-left transition-transform hover:-translate-y-0.5"
-                >
-                  <span className="cn-tag">{g.subject}</span>
-                  <div className="font-semibold mt-2">{g.quizTitle}</div>
-                  <div className="text-xs mt-1" style={{ color: "#64748B" }}>{g.rows.length} сурагч өгсөн</div>
-                </button>
-              ))}
-            </div>
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                <p className="text-xs" style={{ color: "#64748B" }}>
+                  А, Б хувилбартай шалгалтын анализыг нэгтгэж харна.
+                </p>
+                {groups.length >= 2 ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCombineMode((v) => !v);
+                      setCombineIds([]);
+                    }}
+                    className="cn-btn-secondary rounded-md px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5"
+                  >
+                    <Layers size={13} />
+                    {combineMode ? "Болих" : "Хувилбар нэгтгэх"}
+                  </button>
+                ) : null}
+              </div>
+              {looseVariantGroups.length ? (
+                <div className="grid sm:grid-cols-2 gap-3 mb-3">
+                  {looseVariantGroups.map((g) => (
+                    <button
+                      key={g.key}
+                      type="button"
+                      onClick={() => openCombined(g.key)}
+                      className="cn-card rounded-lg p-4 text-left transition-transform hover:-translate-y-0.5"
+                    >
+                      <span className="cn-tag mr-2">{g.subject}</span>
+                      <span className="cn-tag">Нэгтгэсэн анализ</span>
+                      <div className="font-semibold mt-2">{g.baseTitle}</div>
+                      <div className="text-xs mt-1" style={{ color: "#64748B" }}>
+                        {g.variantLabels.join(", ")} хувилбар · {g.uniqueStudents} сурагч өгсөн
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+              <div className="grid sm:grid-cols-2 gap-3">
+                {groups.map((g) => {
+                  const id = g.quizId || g.key;
+                  const checked = combineIds.includes(id);
+                  return (
+                    <button
+                      key={g.key}
+                      type="button"
+                      onClick={() => {
+                        if (combineMode) toggleCombineId(id);
+                        else setSelectedQuizId(id);
+                      }}
+                      className="cn-card rounded-lg p-4 text-left transition-transform hover:-translate-y-0.5"
+                      style={checked ? { borderColor: "#24478F" } : undefined}
+                    >
+                      <span className="cn-tag">{g.subject}</span>
+                      {combineMode ? (
+                        <span className="cn-tag ml-2">{checked ? "Сонгосон" : "Сонгох"}</span>
+                      ) : null}
+                      <div className="font-semibold mt-2">{g.quizTitle}</div>
+                      <div className="text-xs mt-1" style={{ color: "#64748B" }}>{g.rows.length} сурагч өгсөн</div>
+                    </button>
+                  );
+                })}
+              </div>
+              {combineMode ? (
+                <div className="mt-4">
+                  <button
+                    type="button"
+                    disabled={combineIds.length < 2}
+                    onClick={() => openCombined(`combined:manual:${[...combineIds].sort().join(",")}`)}
+                    className="cn-btn-primary rounded-md px-4 py-2 text-sm font-medium disabled:opacity-40"
+                  >
+                    Сонгосон {combineIds.length} шалгалтыг нэгтгэж харах
+                  </button>
+                </div>
+              ) : null}
+            </>
           )}
         </div>
       );
     }
-    const group = groups.find((g) => g.quizId === selectedQuizId || g.key === selectedQuizId);
+    const group = selectedLooseCombined
+      ? makeCombinedQuizAnalysisGroup(selectedLooseCombined.quizzes, attempts, students)
+      : selectedLooseManual.length >= 2
+        ? makeCombinedQuizAnalysisGroup(selectedLooseManual, attempts, students)
+        : groups.find((g) => g.quizId === selectedQuizId || g.key === selectedQuizId);
     return (
       <div>
         <BackRow
@@ -8058,6 +8431,7 @@ function ResultsTable({ setTab, attempts, quizzes = [], students = [], classes =
                     setSelectedClassId(c.id);
                     setSelectedQuizId(null);
                     setOpenKey(null);
+                    resetCombine();
                   }}
                   className="cn-card rounded-lg p-4 w-full text-left transition-transform hover:-translate-y-0.5"
                 >
@@ -8076,7 +8450,7 @@ function ResultsTable({ setTab, attempts, quizzes = [], students = [], classes =
     );
   }
 
-  if (!selectedQuizItem) {
+  if (!selectedQuizItem && !selectedVariantGroup && selectedManualQuizzes.length < 2) {
     return (
       <div>
         <BackRow
@@ -8084,44 +8458,117 @@ function ResultsTable({ setTab, attempts, quizzes = [], students = [], classes =
             setSelectedClassId(null);
             setSelectedQuizId(null);
             setOpenKey(null);
+            resetCombine();
           }}
           title={`${selectedClass.name} анги — шалгалтууд`}
         />
         {classQuizzes.length === 0 ? (
           <EmptyState text="Энэ ангид одоогоор шалгалт алга." />
         ) : (
-          <div className="grid sm:grid-cols-2 gap-3">
-            {classQuizzes.map(({ quiz, uniqueStudents, attemptCount, latest }) => (
-              <button
-                key={quiz.id}
-                type="button"
-                onClick={() => {
-                  setSelectedQuizId(quiz.id);
-                  setOpenKey(null);
-                }}
-                className="cn-card rounded-lg p-4 text-left transition-transform hover:-translate-y-0.5"
-              >
-                <span className="cn-tag">{quiz.subject}</span>
-                <div className="font-semibold mt-2">{quiz.title}</div>
-                <div className="text-xs mt-1.5 flex flex-wrap gap-x-3" style={{ color: "#64748B" }}>
-                  <span>{quiz.questions?.length ? `${quiz.questions.length} асуулт` : null}</span>
-                  <span>{uniqueStudents} сурагч өгсөн</span>
-                  {attemptCount > uniqueStudents ? <span>{attemptCount} оролдлого</span> : null}
-                </div>
-                {latest ? (
-                  <div className="text-xs mt-1" style={{ color: "#64748B" }}>{fmtDate(latest)}</div>
-                ) : (
-                  <div className="text-xs mt-1" style={{ color: "#8A5A00" }}>Одоогоор өгөөгүй</div>
-                )}
-              </button>
-            ))}
-          </div>
+          <>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <p className="text-xs" style={{ color: "#64748B" }}>
+                А, Б хувилбартай шалгалтын анализыг нэгтгэж харна.
+              </p>
+              {classQuizzes.length >= 2 ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCombineMode((v) => !v);
+                    setCombineIds([]);
+                  }}
+                  className="cn-btn-secondary rounded-md px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5"
+                >
+                  <Layers size={13} />
+                  {combineMode ? "Болих" : "Хувилбар нэгтгэх"}
+                </button>
+              ) : null}
+            </div>
+            {variantGroups.length ? (
+              <div className="grid sm:grid-cols-2 gap-3 mb-3">
+                {variantGroups.map((g) => (
+                  <button
+                    key={g.key}
+                    type="button"
+                    onClick={() => openCombined(g.key)}
+                    className="cn-card rounded-lg p-4 text-left transition-transform hover:-translate-y-0.5"
+                  >
+                    <span className="cn-tag mr-2">{g.subject}</span>
+                    <span className="cn-tag">Нэгтгэсэн анализ</span>
+                    <div className="font-semibold mt-2">{g.baseTitle}</div>
+                    <div className="text-xs mt-1.5 flex flex-wrap gap-x-3" style={{ color: "#64748B" }}>
+                      <span>{g.variantLabels.join(", ")} хувилбар</span>
+                      <span>{g.uniqueStudents} сурагч өгсөн</span>
+                      {g.attemptCount > g.uniqueStudents ? <span>{g.attemptCount} оролдлого</span> : null}
+                    </div>
+                    {g.latest ? (
+                      <div className="text-xs mt-1" style={{ color: "#64748B" }}>{fmtDate(g.latest)}</div>
+                    ) : (
+                      <div className="text-xs mt-1" style={{ color: "#8A5A00" }}>Одоогоор өгөөгүй</div>
+                    )}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            <div className="grid sm:grid-cols-2 gap-3">
+              {classQuizzes.map(({ quiz, uniqueStudents, attemptCount, latest }) => {
+                const checked = combineIds.includes(quiz.id);
+                return (
+                  <button
+                    key={quiz.id}
+                    type="button"
+                    onClick={() => {
+                      if (combineMode) toggleCombineId(quiz.id);
+                      else {
+                        setSelectedQuizId(quiz.id);
+                        setOpenKey(null);
+                      }
+                    }}
+                    className="cn-card rounded-lg p-4 text-left transition-transform hover:-translate-y-0.5"
+                    style={checked ? { borderColor: "#24478F" } : undefined}
+                  >
+                    <span className="cn-tag">{quiz.subject}</span>
+                    {combineMode ? (
+                      <span className="cn-tag ml-2">{checked ? "Сонгосон" : "Сонгох"}</span>
+                    ) : null}
+                    <div className="font-semibold mt-2">{quiz.title}</div>
+                    <div className="text-xs mt-1.5 flex flex-wrap gap-x-3" style={{ color: "#64748B" }}>
+                      <span>{quiz.questions?.length ? `${quiz.questions.length} асуулт` : null}</span>
+                      <span>{uniqueStudents} сурагч өгсөн</span>
+                      {attemptCount > uniqueStudents ? <span>{attemptCount} оролдлого</span> : null}
+                    </div>
+                    {latest ? (
+                      <div className="text-xs mt-1" style={{ color: "#64748B" }}>{fmtDate(latest)}</div>
+                    ) : (
+                      <div className="text-xs mt-1" style={{ color: "#8A5A00" }}>Одоогоор өгөөгүй</div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            {combineMode ? (
+              <div className="mt-4">
+                <button
+                  type="button"
+                  disabled={combineIds.length < 2}
+                  onClick={() => openCombined(`combined:manual:${[...combineIds].sort().join(",")}`)}
+                  className="cn-btn-primary rounded-md px-4 py-2 text-sm font-medium disabled:opacity-40"
+                >
+                  Сонгосон {combineIds.length} шалгалтыг нэгтгэж харах
+                </button>
+              </div>
+            ) : null}
+          </>
         )}
       </div>
     );
   }
 
-  const group = makeQuizAnalysisGroup(selectedQuizItem.quiz, classAttempts, classStudents);
+  const group = selectedVariantGroup
+    ? makeCombinedQuizAnalysisGroup(selectedVariantGroup.quizzes, classAttempts, classStudents)
+    : selectedManualQuizzes.length >= 2
+      ? makeCombinedQuizAnalysisGroup(selectedManualQuizzes, classAttempts, classStudents)
+      : makeQuizAnalysisGroup(selectedQuizItem.quiz, classAttempts, classStudents);
   return (
     <div>
       <BackRow
@@ -8129,7 +8576,7 @@ function ResultsTable({ setTab, attempts, quizzes = [], students = [], classes =
           setSelectedQuizId(null);
           setOpenKey(null);
         }}
-        title={selectedQuizItem.quiz.title}
+        title={group.quizTitle}
       />
       <QuizAnalysisView
         group={group}
