@@ -20,9 +20,11 @@
 14. Сурагч нэвтрэхэд багш зөвшөөрөхийн тулд **нэмж** `supabase-student-login-approval.sql`-ийг Run хийнэ.
 15. Багш өөрийн хичээлийн жагсаалт үүсгэхийн тулд **нэмж** `supabase-subjects.sql`-ийг Run хийнэ.
 16. Сурагч шалгалтыг нэг удаа өгч, багш зөвшөөрсөн үед дахин өгөхийн тулд **нэмж** `supabase-quiz-retake.sql`-ийг Run хийнэ.
-17. **Authentication → Providers → Email** идэвхтэй эсэхийг шалгана.
-18. **Authentication → Users → Add user** дарж багшийн имэйл, нууц үг үүсгэнэ (эсвэл апп дээр бүртгүүлэхийг зөвшөөрнө).
-19. Зүүн талын цэснээс **Project Settings → API** руу орж, дараах 2 утгыг хуулж ав:
+17. Цаасаар авсан шалгалтын оноог гараар оруулахын тулд **нэмж** `supabase-paper-exams.sql`-ийг Run хийнэ.
+18. Цаасан шалгалтад бутархай оноо хадгалахын тулд **нэмж** `supabase-paper-decimal-scores.sql`-ийг Run хийнэ. Хэрэв `supabase-paper-exams.sql`-ийг шинээр ажиллуулж байгаа бол энэ алхам тэнд багтсан.
+19. **Authentication → Providers → Email** идэвхтэй эсэхийг шалгана.
+20. **Authentication → Users → Add user** дарж багшийн имэйл, нууц үг үүсгэнэ (эсвэл апп дээр бүртгүүлэхийг зөвшөөрнө).
+21. Зүүн талын цэснээс **Project Settings → API** руу орж, дараах 2 утгыг хуулж ав:
    - **Project URL** (жишээ нь `https://xxxxx.supabase.co`)
    - **anon public key**
 
@@ -107,6 +109,8 @@ angiin-devter/
 ├── supabase-student-login-approval.sql ← Нэвтрэхэд багшийн зөвшөөрөл
 ├── supabase-subjects.sql      ← Багшийн заах хичээлийн жагсаалт
 ├── supabase-quiz-retake.sql   ← Шалгалтыг дахин өгөх багшийн зөвшөөрөл
+├── supabase-paper-exams.sql   ← Цаасан шалгалтын оноо гараар оруулах
+├── supabase-paper-decimal-scores.sql ← Цаасан шалгалтын бутархай оноо
 ├── supabase-quiz-images.sql   ← Шалгалтын зураг Storage bucket
 ├── supabase-quiz-timing.sql   ← Шалгалтын хугацаа + нээх/хаах
 ├── supabase-quiz-class.sql    ← Шалгалтыг анги/түвшинд харуулах

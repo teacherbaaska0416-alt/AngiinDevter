@@ -679,6 +679,7 @@ function quizAudienceLabel(quiz, classes = []) {
 
 function quizVisibleToStudent(quiz, session) {
   if (!quiz) return false;
+  if (quiz.isPaper) return false;
   const hasClass = Boolean(quiz.classId);
   const hasGrade = quiz.grade != null && quiz.grade !== "" && Number(quiz.grade) > 0;
   if (!hasClass && !hasGrade) return true;
@@ -702,7 +703,28 @@ function normalizeOption(o) {
   return opt;
 }
 
+function parseScoreNumber(value) {
+  if (typeof value === "number") return value;
+  const raw = String(value ?? "").trim().replace(",", ".");
+  if (!raw) return NaN;
+  return Number(raw);
+}
+
+function roundScoreValue(value, digits = 2) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  const factor = 10 ** digits;
+  return Math.round((n + Number.EPSILON) * factor) / factor;
+}
+
+function paperPoints(value) {
+  const n = parseScoreNumber(value);
+  if (!Number.isFinite(n) || n <= 0) return 1;
+  return Math.min(1000, roundScoreValue(n));
+}
+
 function questionPoints(q) {
+  if (q?.paper) return paperPoints(q?.points);
   const n = Number(q?.points);
   if (!Number.isFinite(n) || n <= 0) return 1;
   return Math.min(1000, Math.round(n));
@@ -955,6 +977,45 @@ function quizBelongsToClass(quiz, cls) {
   return false;
 }
 
+function isPaperQuiz(quiz) {
+  return Boolean(quiz?.isPaper);
+}
+
+function paperExamQuestions(taskPoints) {
+  return (taskPoints || []).map((points, i) => ({
+    type: "open",
+    text: `Даалгавар ${i + 1}`,
+    imageUrl: "",
+    options: [],
+    correct: 0,
+    corrects: [],
+    answers: [],
+    pairs: [],
+    items: [],
+    points: paperPoints(points),
+    paper: true,
+  }));
+}
+
+function paperExamSqlMissing(error) {
+  const msg = String(error?.message || "");
+  return error?.code === "PGRST204" || /is_paper|schema cache/i.test(msg);
+}
+
+function paperDecimalSqlMissing(error) {
+  const msg = String(error?.message || "");
+  return /invalid input syntax for (type )?integer|column .*score.*integer|column .*total.*integer/i.test(msg);
+}
+
+function clampPaperScore(value, max) {
+  if (value === "" || value == null) return null;
+  const n = parseScoreNumber(value);
+  if (!Number.isFinite(n)) return null;
+  const cap = parseScoreNumber(max);
+  const limit = Number.isFinite(cap) && cap > 0 ? roundScoreValue(cap) : 0;
+  return Math.max(0, Math.min(limit, roundScoreValue(n)));
+}
+
 function studentNamesInClass(students, classId) {
   return new Set((students || []).filter((s) => s.classId === classId).map((s) => s.name));
 }
@@ -1187,7 +1248,7 @@ function exportQuizGradebook(group) {
     const earned = earnedByQuestionForGroup(a, cols, group);
     const hasCells = earned.some((v) => v != null);
     const max = cols.reduce((s, c) => s + c.points, 0) || a.total || 0;
-    const got = hasCells ? earned.reduce((s, v) => s + (Number(v) || 0), 0) : a.score;
+    const got = hasCells ? roundScoreValue(earned.reduce((s, v) => s + (Number(v) || 0), 0)) : a.score;
     const pct = max > 0 ? (got / max) * 100 : 0;
     const tries = attemptCountForRow(group.attempts, a, null);
     return [i + 1, a.studentName, ...(combined ? [a.variantLabel || ""] : []), tries, ...earned.map((v) => (v == null ? "" : v)), max, got, Number(pct.toFixed(1)), performanceLevel(pct)];
@@ -1230,8 +1291,8 @@ function normalizeAttemptDetails(details) {
   return details.map((d) => ({
     text: d?.text || "",
     imageUrl: d?.imageUrl || "",
-    points: questionPoints({ points: d?.points }),
-    earned: Number.isFinite(Number(d?.earned)) ? Math.max(0, Number(d.earned)) : 0,
+    points: paperPoints(d?.points),
+    earned: Number.isFinite(parseScoreNumber(d?.earned)) ? Math.max(0, roundScoreValue(parseScoreNumber(d.earned))) : 0,
     isCorrect: Boolean(d?.isCorrect),
     unanswered: Boolean(d?.unanswered),
     originalIndex: typeof d?.originalIndex === "number" ? d.originalIndex : null,
@@ -1358,11 +1419,12 @@ function normalizeQuestion(q) {
     answers: type === "open" ? normalizeOpenAnswers(q) : [],
     pairs,
     items,
-    points: questionPoints(q),
+    points: q?.paper ? paperPoints(q?.points) : questionPoints(q),
   };
   if (typeof q?.originalIndex === "number") nq.originalIndex = q.originalIndex;
   if (typeof q?.originalCorrect === "number") nq.originalCorrect = q.originalCorrect;
   if (Array.isArray(q?.originalCorrects)) nq.originalCorrects = q.originalCorrects;
+  if (q?.paper) nq.paper = true;
   if (Array.isArray(q?.matchRights)) {
     nq.matchRights = q.matchRights.map((right, i) => ({
       ...normalizeOption(right),
@@ -1383,6 +1445,7 @@ function mapQuiz(q) {
     classId: q.class_id || "",
     grade: q.grade != null && q.grade !== "" ? Number(q.grade) : null,
     forGrade: Boolean(q.for_grade),
+    isPaper: Boolean(q.is_paper) || (q.questions || []).some((item) => item?.paper),
     createdAt: new Date(q.created_at).getTime(),
   };
 }
@@ -1999,8 +2062,8 @@ export default function ClassroomApp() {
     quizId: a.quiz_id,
     quizTitle: a.quiz_title,
     subject: a.subject,
-    score: a.score,
-    total: a.total,
+    score: roundScoreValue(a.score),
+    total: roundScoreValue(a.total),
     details: normalizeAttemptDetails(a.details),
     date: new Date(a.date).getTime(),
   });
@@ -3309,6 +3372,7 @@ export default function ClassroomApp() {
 
   async function startStudentQuiz(quiz) {
     if (!quiz?.id) return;
+    if (quiz.isPaper) return;
     let isOpen = Boolean(quiz.isOpen);
     if (supabase) {
       const { data } = await supabase.from("quizzes").select("is_open").eq("id", quiz.id).maybeSingle();
@@ -3386,6 +3450,176 @@ export default function ClassroomApp() {
       return;
     }
     setRetakeGrants((prev) => [mapRetakeGrant(data), ...prev.filter((g) => g.id !== data.id)]);
+  }
+
+  async function savePaperExam({ quizId, classId, title, subject, taskPoints, studentScores }) {
+    if (!supabase) return { ok: false, error: "Supabase холболт алга." };
+    const cls = classes.find((c) => c.id === classId);
+    if (!cls) return { ok: false, error: "Анги олдсонгүй." };
+    const cleanTitle = String(title || "").trim();
+    const cleanSubject = String(subject || "").trim();
+    if (!cleanTitle) return { ok: false, error: "Шалгалтын нэр оруулна уу." };
+    if (!cleanSubject) return { ok: false, error: "Судлагдахуун сонгоно уу." };
+    const questions = paperExamQuestions(taskPoints);
+    if (!questions.length) return { ok: false, error: "Даалгаврын тоо оруулна уу." };
+    const points = questions.map((q) => q.points);
+    const total = roundScoreValue(points.reduce((sum, p) => sum + p, 0));
+    const quizPayload = {
+      title: cleanTitle,
+      subject: cleanSubject,
+      questions,
+      duration_minutes: 1,
+      is_open: false,
+      class_id: cls.id,
+      grade: cls.grade,
+      for_grade: false,
+      is_paper: true,
+    };
+
+    let quizRow = null;
+    const writeQuiz = async (payload) => {
+      if (quizId) {
+        return supabase.from("quizzes").update(payload).eq("id", quizId).select().single();
+      }
+      return supabase.from("quizzes").insert(payload).select().single();
+    };
+    let { data: quizData, error: quizError } = await writeQuiz(quizPayload);
+    if (quizError && paperExamSqlMissing(quizError)) {
+      const { is_paper: _omitPaper, ...withoutPaper } = quizPayload;
+      ({ data: quizData, error: quizError } = await writeQuiz(withoutPaper));
+    }
+    if (quizError) {
+      if (quizError.code === "42501" || quizError.message?.includes("policy")) {
+        return { ok: false, error: "Шалгалт хадгалах эрх хүрэлцэхгүй. Багшаар нэвтэрсэн эсэхээ шалгана уу." };
+      }
+      if (quizError.code === "PGRST204" || quizError.message?.includes("class_id") || quizError.message?.includes("for_grade")) {
+        return { ok: false, error: "Шалгалтын ангийн багана байхгүй. Supabase SQL Editor-т supabase-quiz-class.sql-ийг Run хийнэ үү." };
+      }
+      return { ok: false, error: quizId ? "Цаасан шалгалт шинэчлэхэд алдаа гарлаа." : "Цаасан шалгалт хадгалахад алдаа гарлаа." };
+    }
+    quizRow = quizData;
+    if (quizId) {
+      setQuizzes((prev) => prev.map((q) => (q.id === quizId ? mapQuiz(quizData) : q)));
+    } else {
+      setQuizzes((prev) => [mapQuiz(quizData), ...prev]);
+    }
+
+    const classStudents = students.filter((s) => s.classId === cls.id);
+    const existing = attempts.filter((a) => a.quizId === quizRow.id);
+    const savedAttempts = [];
+    const removedIds = new Set();
+
+    for (const student of classStudents) {
+      const raw = studentScores?.[student.id];
+      const filled = Array.isArray(raw) && raw.some((v) => v !== "" && v != null);
+      const prior = existing.find((a) => attemptMatchesStudent(a, student));
+      if (!filled) {
+        if (prior?.id) {
+          const { error, count } = await supabase.from("attempts").delete({ count: "exact" }).eq("id", prior.id);
+          if (error || count === 0) {
+            if (error?.code === "42501" || /policy/i.test(error?.message || "") || count === 0) {
+              return { ok: false, error: "Оноо засах эрх хүрэлцэхгүй. Supabase SQL Editor-т supabase-paper-exams.sql-ийг Run хийнэ үү." };
+            }
+            return { ok: false, error: "Хоосон оноог устгахад алдаа гарлаа." };
+          }
+          removedIds.add(prior.id);
+        }
+        continue;
+      }
+      const earned = points.map((max, i) => clampPaperScore(raw[i], max) ?? 0);
+      const score = roundScoreValue(earned.reduce((sum, v) => sum + v, 0));
+      const details = points.map((max, i) => ({
+        text: `Даалгавар ${i + 1}`,
+        imageUrl: "",
+        points: max,
+        earned: earned[i],
+        isCorrect: earned[i] >= max && max > 0,
+        unanswered: false,
+        originalIndex: i,
+        chosenLabel: "",
+        chosenText: String(earned[i]),
+        chosenImageUrl: "",
+        correctLabel: "",
+        correctText: String(max),
+        correctImageUrl: "",
+      }));
+      const payload = {
+        student_name: student.name,
+        quiz_id: quizRow.id,
+        quiz_title: cleanTitle,
+        subject: cleanSubject,
+        score,
+        total,
+        details,
+      };
+      if (prior?.id) {
+        let { data, error } = await supabase.from("attempts").update(payload).eq("id", prior.id).select().single();
+        if (error && (error.code === "PGRST204" || /details|schema cache/i.test(error.message || ""))) {
+          const { details: _omit, ...withoutDetails } = payload;
+          ({ data, error } = await supabase.from("attempts").update(withoutDetails).eq("id", prior.id).select().single());
+        }
+        if (error) {
+          let inserted = await supabase.from("attempts").insert(payload).select().single();
+          if (inserted.error && (inserted.error.code === "PGRST204" || /details|schema cache/i.test(inserted.error.message || ""))) {
+            const { details: _omit, ...withoutDetails } = payload;
+            inserted = await supabase.from("attempts").insert(withoutDetails).select().single();
+          }
+          if (inserted.error) {
+            if (paperDecimalSqlMissing(inserted.error)) {
+              return { ok: false, error: "Бутархай оноо хадгалахын тулд Supabase SQL Editor-т supabase-paper-decimal-scores.sql-ийг Run хийнэ үү." };
+            }
+            return { ok: false, error: `${studentDisplayName(student)}-ийн оноог хадгалахад алдаа гарлаа.` };
+          }
+          if (roundScoreValue(inserted.data.score) !== score || roundScoreValue(inserted.data.total) !== total) {
+            return { ok: false, error: "Бутархай оноо хадгалахын тулд Supabase SQL Editor-т supabase-paper-decimal-scores.sql-ийг Run хийнэ үү." };
+          }
+          savedAttempts.push(mapAttempt(inserted.data));
+        } else {
+          if (roundScoreValue(data.score) !== score || roundScoreValue(data.total) !== total) {
+            return { ok: false, error: "Бутархай оноо хадгалахын тулд Supabase SQL Editor-т supabase-paper-decimal-scores.sql-ийг Run хийнэ үү." };
+          }
+          savedAttempts.push(mapAttempt(data));
+        }
+      } else {
+        let { data, error } = await supabase.from("attempts").insert(payload).select().single();
+        if (error && (error.code === "PGRST204" || /details|schema cache/i.test(error.message || ""))) {
+          const { details: _omit, ...withoutDetails } = payload;
+          ({ data, error } = await supabase.from("attempts").insert(withoutDetails).select().single());
+        }
+        if (error) {
+          if (paperDecimalSqlMissing(error)) {
+            return { ok: false, error: "Бутархай оноо хадгалахын тулд Supabase SQL Editor-т supabase-paper-decimal-scores.sql-ийг Run хийнэ үү." };
+          }
+          return { ok: false, error: `${studentDisplayName(student)}-ийн оноог хадгалахад алдаа гарлаа.` };
+        }
+        if (roundScoreValue(data.score) !== score || roundScoreValue(data.total) !== total) {
+          return { ok: false, error: "Бутархай оноо хадгалахын тулд Supabase SQL Editor-т supabase-paper-decimal-scores.sql-ийг Run хийнэ үү." };
+        }
+        savedAttempts.push(mapAttempt(data));
+      }
+    }
+
+    setAttempts((prev) => {
+      const keep = prev.filter((a) => a.quizId !== quizRow.id && !removedIds.has(a.id));
+      return [...savedAttempts, ...keep];
+    });
+    return { ok: true, quizId: quizRow.id };
+  }
+
+  async function deletePaperExam(quizId) {
+    if (!quizId || !supabase) return false;
+    const { error: attemptError, count } = await supabase.from("attempts").delete({ count: "exact" }).eq("quiz_id", quizId);
+    if (attemptError || (count === 0 && attempts.some((a) => a.quizId === quizId))) {
+      if (attemptError?.code === "42501" || /policy/i.test(attemptError?.message || "") || count === 0) {
+        setSaveError("Цаасан шалгалт устгах эрх хүрэлцэхгүй. Supabase SQL Editor-т supabase-paper-exams.sql-ийг Run хийнэ үү.");
+      } else {
+        setSaveError("Цаасан шалгалтын оноог устгахад алдаа гарлаа.");
+      }
+      return false;
+    }
+    setAttempts((prev) => prev.filter((a) => a.quizId !== quizId));
+    await deleteQuiz(quizId);
+    return true;
   }
 
   async function addClass() {
@@ -4106,6 +4340,12 @@ export default function ClassroomApp() {
         .cn-grade .cn-sep {
           border-left: 1.5px solid #C9D4EA;
         }
+        .cn-grade .cn-score-input {
+          width: 3.75rem;
+          padding: 4px 2px;
+          text-align: center;
+          font-size: 13px;
+        }
         .cn-qnum {
           display: inline-flex;
           align-items: center;
@@ -4251,6 +4491,8 @@ export default function ClassroomApp() {
               attempts={allAttemptsSorted}
               retakeGrants={retakeGrants}
               grantQuizRetake={grantQuizRetake}
+              savePaperExam={savePaperExam}
+              deletePaperExam={deletePaperExam}
               classes={classes}
               lessonForm={lessonForm}
               setLessonForm={setLessonForm}
@@ -5198,7 +5440,7 @@ function TeacherHome({
   subjects,
   students,
 }) {
-  const openQuizzes = quizzes.filter((q) => q.isOpen).length;
+  const openQuizzes = quizzes.filter((q) => q.isOpen && !q.isPaper).length;
   const recent = attempts.slice(0, 5);
   const stats = [
     { label: "Анги", value: classes.length },
@@ -5230,7 +5472,7 @@ function TeacherHome({
       icon: ClipboardList,
       label: "Шалгалт",
       hint: "Шалгалт үүсгэж, нээнэ",
-      stat: `${quizzes.length} шалгалт · ${openQuizzes} нээлттэй`,
+      stat: `${quizzes.filter((q) => !q.isPaper).length} шалгалт · ${openQuizzes} нээлттэй`,
       tone: "#8A5A00",
       wash: "#F8F0DC",
     },
@@ -7229,6 +7471,7 @@ function QuizBuilder({
 }) {
   const fileRef = useRef(null);
   const subjectOptions = quizSubjectNames(teacherHeaderTitle, subjects);
+  const onlineQuizzes = (quizzes || []).filter((q) => !q.isPaper);
   const showForm = Boolean(quizEditorOpen);
   const setShowForm = (open) => setQuizEditorOpen?.(Boolean(open));
   const [importMsg, setImportMsg] = useState("");
@@ -7726,12 +7969,12 @@ function QuizBuilder({
         </div>
       )}
 
-      <h3 className="text-sm font-semibold mb-3" style={{ color: "#64748B" }}>Шалгалтын жагсаалт ({quizzes.length})</h3>
-      {quizzes.length === 0 ? (
+      <h3 className="text-sm font-semibold mb-3" style={{ color: "#64748B" }}>Шалгалтын жагсаалт ({onlineQuizzes.length})</h3>
+      {onlineQuizzes.length === 0 ? (
         <EmptyState text="Одоогоор шалгалт үүсгээгүй байна." />
       ) : (
         <div className="flex flex-col gap-3">
-          {quizzes.map((q) => (
+          {onlineQuizzes.map((q) => (
             <div key={q.id} className="cn-card rounded-lg p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="min-w-0">
                 <span className="cn-tag mr-2">{q.subject}</span>
@@ -7859,10 +8102,11 @@ function AttemptBreakdown({ details }) {
   );
 }
 
-function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGrants = [], grantQuizRetake }) {
+function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGrants = [], grantQuizRetake, onEditPaper, onDeletePaper }) {
   const cols = group.columns;
   const n = group.rows.length;
   const combined = Boolean(group.combined);
+  const paper = isPaperQuiz(group.quiz) || Boolean(group.paper);
   const [grantBusy, setGrantBusy] = useState(null);
   const quizId = group.quizId && !String(group.quizId).startsWith("title:") ? group.quizId : null;
   const colPossible = cols.map((c) => c.points * n);
@@ -7873,8 +8117,8 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
   const rowData = group.rows.map((a, i) => {
     const earned = earnedByQuestionForGroup(a, cols, group);
     const hasCells = earned.some((v) => v != null);
-    const max = cols.reduce((s, c) => s + c.points, 0) || a.total || 0;
-    const got = hasCells ? earned.reduce((s, v) => s + (Number(v) || 0), 0) : a.score;
+    const max = roundScoreValue(cols.reduce((s, c) => s + c.points, 0) || a.total || 0);
+    const got = hasCells ? roundScoreValue(earned.reduce((s, v) => s + (Number(v) || 0), 0)) : a.score;
     const pct = max > 0 ? (got / max) * 100 : 0;
     const level = performanceLevel(pct);
     levelCounts[level] += 1;
@@ -7892,12 +8136,13 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
           <div>
             <span className="cn-tag mr-2">{group.subject}</span>
             {combined ? <span className="cn-tag mr-2">Нэгтгэсэн анализ</span> : null}
+            {paper ? <span className="cn-tag mr-2">Цаасан шалгалт</span> : null}
             <span className="text-base font-semibold" style={{ color: "#0F172A" }}>{group.quizTitle}</span>
             <p className="text-xs mt-1.5" style={{ color: "#64748B" }}>
               {n} сурагч
               {combined && variantText ? ` · ${variantText} хувилбар` : ""}
               {cols.length ? ` · ${cols.length} даалгавар` : ""}
-              {" · мөр дээр дарж хариуг харна"}
+              {paper ? " · гараар оруулсан оноо" : " · мөр дээр дарж хариуг харна"}
             </p>
             {combined ? (
               <p className="text-xs mt-1" style={{ color: "#64748B" }}>
@@ -7905,13 +8150,34 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
               </p>
             ) : null}
           </div>
-          <button
-            type="button"
-            onClick={() => exportQuizGradebook(group)}
-            className="cn-btn-secondary rounded-md px-3 py-1.5 text-xs font-medium flex items-center gap-1.5"
-          >
-            <Download size={13} /> Excel татах
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {paper && onEditPaper ? (
+              <button
+                type="button"
+                onClick={onEditPaper}
+                className="cn-btn-primary rounded-md px-3 py-1.5 text-xs font-medium flex items-center gap-1.5"
+              >
+                <PencilLine size={13} /> Оноо засах
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => exportQuizGradebook(group)}
+              className="cn-btn-secondary rounded-md px-3 py-1.5 text-xs font-medium flex items-center gap-1.5"
+            >
+              <Download size={13} /> Excel татах
+            </button>
+            {paper && onDeletePaper ? (
+              <button
+                type="button"
+                onClick={onDeletePaper}
+                className="cn-btn-secondary rounded-md px-3 py-1.5 text-xs font-medium"
+                style={{ color: "#9A3324" }}
+              >
+                Устгах
+              </button>
+            ) : null}
+          </div>
         </div>
         <div className="flex flex-wrap gap-1.5 mt-3">
           {PERFORMANCE_LEVELS.map((L) => (
@@ -7922,7 +8188,24 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
         </div>
       </div>
       {n === 0 ? (
-        <EmptyState text="Энэ шалгалтыг одоогоор сурагч өгөөгүй байна." />
+        paper ? (
+          <div>
+            <EmptyState text="Энэ цаасан шалгалтын оноо хараахан оруулаагүй байна." />
+            {onEditPaper ? (
+              <div className="mt-3">
+                <button
+                  type="button"
+                  onClick={onEditPaper}
+                  className="cn-btn-primary rounded-md px-4 py-2 text-sm font-medium inline-flex items-center gap-1.5"
+                >
+                  <PencilLine size={14} /> Оноо оруулах
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <EmptyState text="Энэ шалгалтыг одоогоор сурагч өгөөгүй байна." />
+        )
       ) : (
         <div className="cn-card rounded-xl overflow-x-auto">
           <table className="cn-grade">
@@ -7970,8 +8253,11 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
                   <tr
                     key={a.id}
                     className={open ? "cn-grade-open" : ""}
-                    onClick={() => setOpenKey(open ? null : key)}
-                    style={{ cursor: "pointer" }}
+                    onClick={() => {
+                      if (paper) return;
+                      setOpenKey(open ? null : key);
+                    }}
+                    style={{ cursor: paper ? "default" : "pointer" }}
                   >
                     <td className="text-center cn-sticky-num" style={{ color: "#64748B" }}>{i + 1}</td>
                     <td className="font-medium cn-sticky-name">{a.studentName}</td>
@@ -8093,7 +8379,7 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
           </table>
         </div>
       )}
-      {openKey && openKey.startsWith(`${group.key}:`) ? (
+      {!paper && openKey && openKey.startsWith(`${group.key}:`) ? (
         <div className="mt-3 cn-card rounded-xl overflow-hidden">
           {(() => {
             const name = openKey.slice(group.key.length + 1);
@@ -8115,12 +8401,294 @@ function QuizAnalysisView({ group, openKey, setOpenKey, students = [], retakeGra
   );
 }
 
-function ResultsTable({ setTab, attempts, quizzes = [], students = [], classes = [], retakeGrants = [], grantQuizRetake }) {
+function emptyPaperScores(classStudents, taskCount) {
+  const scores = {};
+  (classStudents || []).forEach((student) => {
+    scores[student.id] = Array.from({ length: taskCount }, () => "");
+  });
+  return scores;
+}
+
+function paperScoresFromAttempts(classStudents, quiz, attempts) {
+  const taskCount = quiz?.questions?.length || 1;
+  const scores = emptyPaperScores(classStudents, taskCount);
+  (classStudents || []).forEach((student) => {
+    const related = (attempts || [])
+      .filter((a) => a.quizId === quiz?.id && attemptMatchesStudent(a, student))
+      .sort((a, b) => b.date - a.date);
+    const latest = related[0];
+    if (!latest) return;
+    const columns = quizQuestionColumns(quiz, [latest]);
+    const earned = earnedByQuestion(latest, columns, quiz);
+    scores[student.id] = columns.map((_, i) => (earned[i] == null ? "" : String(earned[i])));
+  });
+  return scores;
+}
+
+function PaperExamEditor({
+  selectedClass,
+  students = [],
+  subjects = [],
+  teacherHeaderTitle = "",
+  quiz = null,
+  attempts = [],
+  savePaperExam,
+  onCancel,
+  onSaved,
+}) {
+  const classStudents = sortStudents((students || []).filter((s) => s.classId === selectedClass?.id));
+  const subjectOptions = quizSubjectNames(teacherHeaderTitle, subjects);
+  const [title, setTitle] = useState(quiz?.title || "");
+  const [subject, setSubject] = useState(quiz?.subject || subjectOptions[0] || "");
+  const [taskPoints, setTaskPoints] = useState(() =>
+    quiz?.questions?.length ? quiz.questions.map((q) => questionPoints(q)) : Array.from({ length: 10 }, () => 1)
+  );
+  const [scores, setScores] = useState(() =>
+    quiz ? paperScoresFromAttempts(classStudents, quiz, attempts) : emptyPaperScores(classStudents, 10)
+  );
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const totalPoints = taskPoints.reduce((sum, p) => sum + (Number(p) || 0), 0);
+
+  function resizeTasks(nextCount) {
+    const count = Math.max(1, Math.min(40, Math.round(Number(nextCount) || 1)));
+    setTaskPoints((prev) => {
+      const next = prev.slice(0, count);
+      while (next.length < count) next.push(1);
+      return next;
+    });
+    setScores((prev) => {
+      const next = {};
+      classStudents.forEach((student) => {
+        const row = [...(prev[student.id] || [])];
+        while (row.length < count) row.push("");
+        next[student.id] = row.slice(0, count);
+      });
+      return next;
+    });
+  }
+
+  function updateTaskPoints(index, value) {
+    setTaskPoints((prev) => prev.map((p, i) => (i === index ? value : p)));
+  }
+
+  function updateScore(studentId, taskIndex, value) {
+    setScores((prev) => {
+      const row = [...(prev[studentId] || Array.from({ length: taskPoints.length }, () => ""))];
+      row[taskIndex] = value;
+      return { ...prev, [studentId]: row };
+    });
+  }
+
+  function focusScoreCell(studentIndex, taskIndex) {
+    const el = document.querySelector(`[data-paper-score="${studentIndex}-${taskIndex}"]`);
+    if (el) el.focus();
+  }
+
+  async function handleSave() {
+    setError("");
+    const points = taskPoints.map((p) => paperPoints(p));
+    if (taskPoints.some((p) => {
+      const n = parseScoreNumber(p);
+      return String(p).trim() === "" || !Number.isFinite(n) || n <= 0;
+    })) {
+      setError("Даалгавар бүрийн авах оноог 0-ээс их тоогоор оруулна уу. Бутархай оноо оруулж болно.");
+      return;
+    }
+    for (const student of classStudents) {
+      const row = scores[student.id] || [];
+      for (let i = 0; i < points.length; i++) {
+        if (row[i] === "" || row[i] == null) continue;
+        const n = parseScoreNumber(row[i]);
+        if (!Number.isFinite(n) || n < 0 || n > points[i]) {
+          setError(`${studentDisplayName(student)}: ${i + 1}-р даалгаврын оноо 0–${points[i]} хооронд байна.`);
+          return;
+        }
+      }
+    }
+    setSaving(true);
+    const result = await savePaperExam?.({
+      quizId: quiz?.id || null,
+      classId: selectedClass.id,
+      title,
+      subject,
+      taskPoints: points,
+      studentScores: scores,
+    });
+    setSaving(false);
+    if (!result?.ok) {
+      setError(result?.error || "Оноо хадгалахад алдаа гарлаа.");
+      return;
+    }
+    onSaved?.(result.quizId);
+  }
+
+  return (
+    <div>
+      <BackRow
+        onBack={onCancel}
+        title={quiz ? `${selectedClass.name} анги — оноо засах` : `${selectedClass.name} анги — цаасан шалгалт`}
+      />
+      <div className="cn-card rounded-xl p-5 mb-4">
+        <p className="text-xs mb-3" style={{ color: "#64748B" }}>
+          Цаасаар авсан шалгалтын даалгавар бүрийн оноог оруулаад хадгална. Дараа нь үр дүнгийн анализ, Excel татах боломжтой.
+        </p>
+        <input
+          className="cn-input w-full px-3 py-2 text-sm mb-3"
+          placeholder="Шалгалтын нэр"
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+        />
+        <SubjectSelect options={subjectOptions} value={subject} onChange={setSubject} />
+        {subjectOptions.length === 0 ? (
+          <p className="text-xs mb-3" style={{ color: "#9A3324" }}>
+            Судлагдахуун сонгохын тулд эхлээд багшийн мэдээлэл хэсэгт судлагдахуун нэмнэ үү.
+          </p>
+        ) : null}
+        <div className="flex flex-wrap items-end gap-3 mb-3">
+          <label className="text-sm">
+            <span className="block text-xs mb-1" style={{ color: "#64748B" }}>Даалгаврын тоо</span>
+            <input
+              type="number"
+              min={1}
+              max={40}
+              className="cn-input w-24 px-3 py-2 text-sm"
+              value={taskPoints.length}
+              onChange={(e) => resizeTasks(e.target.value)}
+            />
+          </label>
+          <div className="text-xs pb-2" style={{ color: "#64748B" }}>
+            Нийт оноо: <span className="font-semibold" style={{ color: "#24478F" }}>{totalPoints}</span>
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {taskPoints.map((points, i) => (
+            <label key={i} className="text-xs" style={{ color: "#64748B" }}>
+              <span className="block mb-1">{i + 1}-р даалгавар</span>
+              <input
+                type="text"
+                inputMode="decimal"
+                className="cn-input w-16 px-2 py-1.5 text-sm text-center"
+                value={points}
+                onChange={(e) => updateTaskPoints(i, e.target.value)}
+              />
+            </label>
+          ))}
+        </div>
+      </div>
+
+      {classStudents.length === 0 ? (
+        <EmptyState text="Энэ ангид сурагч бүртгээгүй байна. Эхлээд Анги хэсэгт сурагч нэмнэ үү." />
+      ) : (
+        <div className="cn-card rounded-xl overflow-x-auto mb-4">
+          <table className="cn-grade">
+            <thead>
+              <tr>
+                <th className="text-center cn-sticky-num">№</th>
+                <th className="text-left cn-sticky-name">Сурагчийн нэр</th>
+                {taskPoints.map((_, i) => (
+                  <th key={i} className="text-center">
+                    <span className="cn-qnum">{i + 1}</span>
+                  </th>
+                ))}
+                <th className="text-center cn-sep">Авсан</th>
+              </tr>
+              <tr>
+                <th className="cn-sticky-num" />
+                <th className="text-left cn-sticky-name" style={{ fontWeight: 500 }}>Даалгаврын оноо</th>
+                {taskPoints.map((points, i) => (
+                  <th key={i} className="text-center">{points}</th>
+                ))}
+                <th className="cn-sep" />
+              </tr>
+            </thead>
+            <tbody>
+              {classStudents.map((student, studentIndex) => {
+                const row = scores[student.id] || [];
+                const got = roundScoreValue(row.reduce((sum, value, i) => {
+                  const n = clampPaperScore(value, parseScoreNumber(taskPoints[i]) || 0);
+                  return sum + (n || 0);
+                }, 0));
+                const anyFilled = row.some((value) => value !== "" && value != null);
+                return (
+                  <tr key={student.id}>
+                    <td className="text-center cn-sticky-num" style={{ color: "#64748B" }}>
+                      {student.studentNo || studentIndex + 1}
+                    </td>
+                    <td className="font-medium cn-sticky-name">{studentDisplayName(student)}</td>
+                    {taskPoints.map((max, taskIndex) => (
+                      <td key={taskIndex} className="text-center">
+                        <input
+                          data-paper-score={`${studentIndex}-${taskIndex}`}
+                          type="text"
+                          inputMode="decimal"
+                          className="cn-input cn-score-input"
+                          value={row[taskIndex] ?? ""}
+                          onChange={(e) => updateScore(student.id, taskIndex, e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              const nextStudent = studentIndex + 1;
+                              if (nextStudent < classStudents.length) focusScoreCell(nextStudent, taskIndex);
+                            }
+                          }}
+                        />
+                      </td>
+                    ))}
+                    <td className="text-center cn-sep font-semibold">
+                      {anyFilled ? got : <span style={{ color: "#D5DCE8" }}>—</span>}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {error ? (
+        <div className="mb-3 text-sm px-3 py-2 rounded" style={{ background: "#FBE7E4", color: "#9A3324" }}>
+          {error}
+        </div>
+      ) : null}
+
+      <div className="flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          onClick={handleSave}
+          disabled={saving || classStudents.length === 0}
+          className="cn-btn-primary rounded-md px-4 py-2 text-sm font-medium disabled:opacity-40 inline-flex items-center gap-1.5"
+        >
+          {saving ? <Loader2 size={14} className="animate-spin" /> : null}
+          Оноо хадгалах
+        </button>
+        <button type="button" onClick={onCancel} className="text-xs underline" style={{ color: "#64748B" }}>
+          Болих
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function ResultsTable({
+  setTab,
+  attempts,
+  quizzes = [],
+  students = [],
+  classes = [],
+  subjects = [],
+  teacherHeaderTitle = "",
+  retakeGrants = [],
+  grantQuizRetake,
+  savePaperExam,
+  deletePaperExam,
+}) {
   const [selectedClassId, setSelectedClassId] = useState(null);
   const [selectedQuizId, setSelectedQuizId] = useState(null);
   const [openKey, setOpenKey] = useState(null);
   const [combineMode, setCombineMode] = useState(false);
   const [combineIds, setCombineIds] = useState([]);
+  const [paperEdit, setPaperEdit] = useState(null);
 
   const selectedClass = (classes || []).find((c) => c.id === selectedClassId) || null;
   const classAttempts = selectedClass ? attemptsForClass(attempts, students, selectedClass.id) : [];
@@ -8326,7 +8894,7 @@ function ResultsTable({ setTab, attempts, quizzes = [], students = [], classes =
       <div>
         <BackRow onBack={() => setTab("home")} title="Сурагчдын үр дүн" />
         <p className="text-xs mb-4" style={{ color: "#64748B" }}>
-          Ангиа сонгоод тухайн ангийн авсан шалгалтуудыг харна.
+          Ангиа сонгоод тухайн ангийн авсан шалгалтуудыг харна. Цаасаар авсан шалгалтын оноог анги дотроос гараар оруулна.
         </p>
         {classes.length === 0 ? (
           <EmptyState text="Одоогоор анги үүсгээгүй байна." />
@@ -8367,6 +8935,27 @@ function ResultsTable({ setTab, attempts, quizzes = [], students = [], classes =
     );
   }
 
+  if (paperEdit && selectedClass) {
+    const editingQuiz = paperEdit.quizId ? (quizzes || []).find((q) => q.id === paperEdit.quizId) || null : null;
+    return (
+      <PaperExamEditor
+        selectedClass={selectedClass}
+        students={students}
+        subjects={subjects}
+        teacherHeaderTitle={teacherHeaderTitle}
+        quiz={editingQuiz}
+        attempts={attempts}
+        savePaperExam={savePaperExam}
+        onCancel={() => setPaperEdit(null)}
+        onSaved={(quizId) => {
+          setPaperEdit(null);
+          setSelectedQuizId(quizId);
+          setOpenKey(null);
+        }}
+      />
+    );
+  }
+
   if (!selectedQuizItem && !selectedVariantGroup && selectedManualQuizzes.length < 2) {
     return (
       <div>
@@ -8375,12 +8964,22 @@ function ResultsTable({ setTab, attempts, quizzes = [], students = [], classes =
             setSelectedClassId(null);
             setSelectedQuizId(null);
             setOpenKey(null);
+            setPaperEdit(null);
             resetCombine();
           }}
           title={`${selectedClass.name} анги — шалгалтууд`}
         />
+        <div className="mb-4">
+          <button
+            type="button"
+            onClick={() => setPaperEdit({ quizId: null })}
+            className="cn-btn-primary rounded-md px-4 py-2 text-sm font-medium inline-flex items-center gap-1.5"
+          >
+            <PencilLine size={14} /> Цаасан шалгалтын оноо оруулах
+          </button>
+        </div>
         {classQuizzes.length === 0 ? (
-          <EmptyState text="Энэ ангид одоогоор шалгалт алга." />
+          <EmptyState text="Энэ ангид одоогоор шалгалт алга. Цаасаар авсан шалгалтын оноог дээрх товчоор оруулна уу." />
         ) : (
           <>
             <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
@@ -8436,7 +9035,9 @@ function ResultsTable({ setTab, attempts, quizzes = [], students = [], classes =
                     type="button"
                     onClick={() => {
                       if (combineMode) toggleCombineId(quiz.id);
-                      else {
+                      else if (quiz.isPaper && uniqueStudents === 0) {
+                        setPaperEdit({ quizId: quiz.id });
+                      } else {
                         setSelectedQuizId(quiz.id);
                         setOpenKey(null);
                       }
@@ -8445,6 +9046,7 @@ function ResultsTable({ setTab, attempts, quizzes = [], students = [], classes =
                     style={checked ? { borderColor: "#24478F" } : undefined}
                   >
                     <span className="cn-tag">{quiz.subject}</span>
+                    {quiz.isPaper ? <span className="cn-tag ml-2">Цаасан шалгалт</span> : null}
                     {combineMode ? (
                       <span className="cn-tag ml-2">{checked ? "Сонгосон" : "Сонгох"}</span>
                     ) : null}
@@ -8457,7 +9059,9 @@ function ResultsTable({ setTab, attempts, quizzes = [], students = [], classes =
                     {latest ? (
                       <div className="text-xs mt-1" style={{ color: "#64748B" }}>{fmtDate(latest)}</div>
                     ) : (
-                      <div className="text-xs mt-1" style={{ color: "#8A5A00" }}>Одоогоор өгөөгүй</div>
+                      <div className="text-xs mt-1" style={{ color: "#8A5A00" }}>
+                        {quiz.isPaper ? "Оноо оруулаагүй" : "Одоогоор өгөөгүй"}
+                      </div>
                     )}
                   </button>
                 );
@@ -8502,6 +9106,22 @@ function ResultsTable({ setTab, attempts, quizzes = [], students = [], classes =
         students={classStudents}
         retakeGrants={retakeGrants}
         grantQuizRetake={grantQuizRetake}
+        onEditPaper={
+          isPaperQuiz(group.quiz)
+            ? () => setPaperEdit({ quizId: group.quiz.id })
+            : undefined
+        }
+        onDeletePaper={
+          isPaperQuiz(group.quiz) && deletePaperExam
+            ? async () => {
+                const ok = await deletePaperExam(group.quiz.id);
+                if (ok) {
+                  setSelectedQuizId(null);
+                  setOpenKey(null);
+                }
+              }
+            : undefined
+        }
       />
     </div>
   );

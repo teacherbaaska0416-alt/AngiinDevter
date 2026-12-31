@@ -24,6 +24,7 @@ create table if not exists quizzes (
   class_id uuid,
   grade int,
   for_grade boolean not null default false,
+  is_paper boolean not null default false,
   created_at timestamptz not null default now()
 );
 
@@ -33,8 +34,8 @@ create table if not exists attempts (
   quiz_id uuid,
   quiz_title text not null,
   subject text not null,
-  score int not null,
-  total int not null,
+  score numeric(8,2) not null,
+  total numeric(8,2) not null,
   details jsonb not null default '[]'::jsonb,
   date timestamptz not null default now()
 );
@@ -166,6 +167,10 @@ create policy "Teachers delete quizzes" on quizzes for delete to authenticated u
 
 -- Сурагч шалгалтын үр дүн илгээнэ (нэрээр, нэвтрэлтгүй)
 create policy "Public insert attempts" on attempts for insert with check (true);
+
+-- Багш цаасан шалгалтын оноог засаж, устгана
+create policy "Teachers update attempts" on attempts for update to authenticated using (true) with check (true);
+create policy "Teachers delete attempts" on attempts for delete to authenticated using (true);
 
 -- Анги: багш зөвхөн өөрийнхөө ангийг удирдана
 create policy "Teachers read own classes" on classes
